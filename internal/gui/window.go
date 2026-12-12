@@ -65,12 +65,41 @@ func (a *App) statusUpdater() {
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 	for range ticker.C {
+		// Drain status updates: errors written to statusCh used to be never
+		// read (GetStatus had no callers) — the client "said nothing" on a
+		// wrong password etc. Surface them: statusbar line + popup.
+	drain:
+		for {
+			select {
+			case s := <-a.statusCh:
+				if s.Error == "" {
+					continue
+				}
+				msg := s.Error
+				if len(msg) > 90 {
+					msg = msg[:90] + "…"
+				}
+				if a.errStatus != nil {
+					a.errStatus.Text = "ERROR: " + msg
+					a.errStatus.Color = dangerRed
+					a.errStatus.Refresh()
+				}
+				dialog.ShowError(fmt.Errorf("%s", s.Error), a.mainWin)
+			default:
+				break drain
+			}
+		}
+
 		if a.mainStatus == nil {
 			continue
 		}
 		if a.client != nil && a.client.IsConnected() {
 			a.mainStatus.Text = "CONNECTED"
 			a.mainStatus.Color = neonGreen
+			if a.errStatus != nil && a.errStatus.Text != "" {
+				a.errStatus.Text = ""
+				a.errStatus.Refresh()
+			}
 		} else {
 			a.mainStatus.Text = "DISCONNECTED"
 			a.mainStatus.Color = dangerRed
@@ -163,6 +192,10 @@ func (a *App) createStatusBar() fyne.CanvasObject {
 	statusText := canvas.NewText("SECURE_CONNECTION", neonGreen)
 	statusText.TextSize = 11
 
+	// Last connection error (password etc.) — filled by statusUpdater.
+	a.errStatus = canvas.NewText("", dangerRed)
+	a.errStatus.TextSize = 11
+
 	latencyText := canvas.NewText("LATENCY: --ms", textGrey)
 	latencyText.TextSize = 11
 
@@ -175,7 +208,7 @@ func (a *App) createStatusBar() fyne.CanvasObject {
 		}
 	}()
 
-	left := container.NewHBox(statusText, layout.NewSpacer(), latencyText)
+	left := container.NewHBox(statusText, layout.NewSpacer(), a.errStatus, latencyText)
 	right := container.NewHBox(timeText)
 
 	return container.NewStack(
@@ -329,6 +362,13 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 		singlerun.Resolve(a.config.Client.LockPath))
 	lockInfo.Wrapping = fyne.TextWrapBreak
 
+	// Planned connection rotation (client.yaml rotate_minutes/rotate_jitter).
+	rotInfo := widget.NewLabel(fmt.Sprintf(
+		"Rotation (client.yaml rotate_minutes): %d min, jitter %.0f%%%s",
+		a.config.Client.RotateMinutes, a.config.Client.RotateJitter*100,
+		map[bool]string{true: "", false: " — OFF"}[a.config.Client.RotateMinutes > 0]))
+	rotInfo.Wrapping = fyne.TextWrapBreak
+
 	saveBtn := widget.NewButton("Save", func() {
 		a.config.Client.ServerAddr = serverEntry.Text
 		a.config.Client.ServerPort = parsePort(portEntry.Text)
@@ -351,7 +391,7 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 	)
 
 	return container.NewBorder(nil,
-		container.NewVBox(lockInfo, autoConnectCheck), nil, saveBtn, form)
+		container.NewVBox(lockInfo, rotInfo, autoConnectCheck), nil, saveBtn, form)
 }
 
 func (a *App) createHelpTab() fyne.CanvasObject {

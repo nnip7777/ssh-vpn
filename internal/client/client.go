@@ -2,6 +2,7 @@ package client
 
 import (
 	"fmt"
+	"math/rand"
 	"net"
 	"sync"
 	"time"
@@ -20,6 +21,7 @@ type extraConn struct {
 	negotiator  *sshtransport.ChannelNegotiator
 	channelMgr  *channel.Manager
 	refreshStop chan struct{}
+	port        int
 }
 
 type Client struct {
@@ -56,6 +58,11 @@ type Client struct {
 	// from Stop) — kept separate so extra-port dials don't hold c.mu.
 	extraMu     sync.Mutex
 	extraConns []*extraConn
+
+	// Planned-rotation bookkeeping (guarded by mu): one main loop and one
+	// loop per extra port per client generation — reset on Stop.
+	rotMainStarted bool
+	rotExtras      map[int]bool
 }
 
 func New(cfg *config.Config, logger *zap.Logger) (*Client, error) {
@@ -194,6 +201,21 @@ func (c *Client) Connect() error {
 	// own stop-check (deadlock under the old defer-unlock).
 	c.mu.Unlock()
 
+	// Planned rotation for the main transport (once per client generation).
+	if mins := c.config.Client.RotateMinutes; mins > 0 {
+		c.mu.Lock()
+		spawnMain := !c.rotMainStarted
+		c.rotMainStarted = true
+		c.mu.Unlock()
+		if spawnMain {
+			base := time.Duration(mins) * time.Minute
+			go c.rotateLoopMain(base, c.config.Client.RotateJitter)
+			c.logger.Info("connection rotation enabled",
+				zap.Duration("base", base),
+				zap.Float64("jitter", c.config.Client.RotateJitter))
+		}
+	}
+
 	for _, extraPort := range c.config.Client.ExtraPorts {
 		c.connectExtraPort(extraPort)
 	}
@@ -202,20 +224,22 @@ func (c *Client) Connect() error {
 	return nil
 }
 
-func (c *Client) connectExtraPort(port int) {
+// dialExtra builds a fully negotiated extra-port connection (no side effects
+// on client state). Used by the initial connect and by planned rotation.
+func (c *Client) dialExtra(port int) (*extraConn, error) {
 	addr := fmt.Sprintf("%s:%d", c.config.Client.ServerAddr, port)
 	c.logger.Info("connecting to extra port", zap.String("addr", addr))
 
 	sshCfg, err := sshtransport.NewSSHClientConfig(c.sshConfig, c.logger)
 	if err != nil {
 		c.logger.Warn("failed to create SSH config for extra port", zap.Error(err))
-		return
+		return nil, err
 	}
 
 	transport := sshtransport.NewTransport(addr, sshCfg, c.logger)
 	if err := transport.Connect(); err != nil {
 		c.logger.Warn("failed to connect to extra port", zap.Error(err))
-		return
+		return nil, err
 	}
 
 	handshake := sshtransport.NewClientHandshake(transport.GetConnection(), c.logger)
@@ -225,7 +249,7 @@ func (c *Client) connectExtraPort(port int) {
 	if err := handshake.DoClientHandshake(); err != nil {
 		transport.Close()
 		c.logger.Warn("handshake failed on extra port", zap.Error(err))
-		return
+		return nil, err
 	}
 
 	extraMgr := channel.NewManager(
@@ -240,7 +264,7 @@ func (c *Client) connectExtraPort(port int) {
 	if err := negotiator.NegotiateChannels(); err != nil {
 		transport.Close()
 		c.logger.Warn("channel negotiation failed on extra port", zap.Error(err))
-		return
+		return nil, err
 	}
 
 	refreshStop := make(chan struct{})
@@ -249,11 +273,19 @@ func (c *Client) connectExtraPort(port int) {
 
 	transport.StartKeepalive(15 * time.Second)
 
-	ec := &extraConn{
+	return &extraConn{
 		transport:   transport,
 		negotiator:  negotiator,
 		channelMgr:  extraMgr,
 		refreshStop: refreshStop,
+		port:        port,
+	}, nil
+}
+
+func (c *Client) connectExtraPort(port int) {
+	ec, err := c.dialExtra(port)
+	if err != nil {
+		return // dialExtra already logged
 	}
 	// Abort if Stop() won the race while we were dialing — never leak an
 	// extra connection past shutdown.
@@ -261,15 +293,128 @@ func (c *Client) connectExtraPort(port int) {
 	stopped := c.stopChClosedLocked()
 	c.mu.Unlock()
 	if stopped {
-		close(refreshStop)
-		transport.Close()
+		close(ec.refreshStop)
+		ec.transport.Close()
 		return
 	}
 	c.extraMu.Lock()
 	c.extraConns = append(c.extraConns, ec)
 	c.extraMu.Unlock()
-
 	c.logger.Info("connected to extra port", zap.Int("port", port))
+
+	// Planned rotation for this port (once per client generation).
+	if mins := c.config.Client.RotateMinutes; mins > 0 {
+		c.mu.Lock()
+		if c.rotExtras == nil {
+			c.rotExtras = map[int]bool{}
+		}
+		spawn := !c.rotExtras[port]
+		c.rotExtras[port] = true
+		c.mu.Unlock()
+		if spawn {
+			go c.rotateLoopExtra(port,
+				time.Duration(mins)*time.Minute, c.config.Client.RotateJitter)
+		}
+	}
+}
+
+// randJittered returns base scaled by a random factor in [1-jitter, 1+jitter].
+func randJittered(base time.Duration, jitter float64) time.Duration {
+	if jitter <= 0 {
+		return base
+	}
+	if jitter > 0.9 {
+		jitter = 0.9
+	}
+	return time.Duration(float64(base) * (1 + (rand.Float64()*2 - 1) * jitter))
+}
+
+// rotateLoopMain restarts the MAIN transport on a randomized schedule so
+// session durations never line up across days/ports (ISP DPI sees flows of
+// "random" lifetime instead of a metronome). Shares reconnectMu with the
+// failure path — a planned rotation never collides with a real reconnect.
+func (c *Client) rotateLoopMain(base time.Duration, jitter float64) {
+	c.mu.Lock()
+	stopCh := c.stopCh
+	c.mu.Unlock()
+	for {
+		d := randJittered(base, jitter)
+		select {
+		case <-stopCh:
+			return
+		case <-time.After(d):
+		}
+		c.mu.Lock()
+		alive := c.running && !c.stopChClosedLocked()
+		c.mu.Unlock()
+		if !alive {
+			return
+		}
+		c.logger.Info("planned main connection rotation",
+			zap.Duration("nextIn", d))
+		c.reconnectEx(false, false)
+	}
+}
+
+// rotateLoopExtra restarts ONE extra-port connection on its own randomized
+// schedule (staggered against the main transport and other ports). On dial
+// failure the old connection is kept — rotation never causes an outage.
+func (c *Client) rotateLoopExtra(port int, base time.Duration, jitter float64) {
+	c.mu.Lock()
+	stopCh := c.stopCh
+	c.mu.Unlock()
+	for {
+		d := randJittered(base, jitter)
+		select {
+		case <-stopCh:
+			return
+		case <-time.After(d):
+		}
+		c.mu.Lock()
+		alive := c.running && !c.stopChClosedLocked()
+		c.mu.Unlock()
+		if !alive {
+			return
+		}
+		if !c.reconnectMu.TryLock() {
+			continue // a reconnect/rotation is in flight — try next cycle
+		}
+		newEC, err := c.dialExtra(port)
+		if err != nil {
+			c.reconnectMu.Unlock()
+			c.logger.Warn("extra port rotation failed, keeping old connection",
+				zap.Int("port", port), zap.Duration("nextIn", d), zap.Error(err))
+			continue
+		}
+		// Swap under mu: refuse if Stop()/generation change won the race.
+		c.mu.Lock()
+		if !c.running || c.stopChClosedLocked() {
+			c.mu.Unlock()
+			close(newEC.refreshStop)
+			newEC.transport.Close()
+			c.reconnectMu.Unlock()
+			return
+		}
+		var old *extraConn
+		c.extraMu.Lock()
+		for i, x := range c.extraConns {
+			if x.port == port {
+				old = x
+				c.extraConns = append(c.extraConns[:i], c.extraConns[i+1:]...)
+				break
+			}
+		}
+		c.extraConns = append(c.extraConns, newEC)
+		c.extraMu.Unlock()
+		c.mu.Unlock()
+		c.reconnectMu.Unlock()
+		if old != nil {
+			close(old.refreshStop)
+			old.transport.Close()
+		}
+		c.logger.Info("extra port rotated",
+			zap.Int("port", port), zap.Duration("interval", d))
+	}
 }
 
 // stopChClosedLocked reports whether stopCh is already closed. c.mu must be held.
@@ -373,15 +518,27 @@ func (c *Client) checkConnection() {
 }
 
 func (c *Client) reconnect() {
-	// Serialize reconnects without holding c.mu — Quit/Stop/IsConnected must
-	// stay responsive while dials/sleeps run (was a permanent self-deadlock:
-	// mu held across attempts and Stop() re-locking it).
+	// Failure path: rebuild everything (main + extra ports) and refresh routes.
+	c.reconnectEx(true, true)
+}
+
+// reconnectEx rebuilds the main transport. closeExtras also rebuilds the
+// extra-port connections (failure recovery); planned rotation passes false so
+// extras stay on their own staggered schedules. refreshRoutes re-runs
+// SaveAndSetup (gateway may have changed) — rotation skips it: routes do not
+// depend on the SSH transport.
+func (c *Client) reconnectEx(closeExtras, refreshRoutes bool) {
+	// Serialize reconnects/rotations without holding c.mu — Quit/Stop/
+	// IsConnected must stay responsive while dials/sleeps run (was a
+	// permanent self-deadlock: mu held across attempts and Stop() re-locking).
 	if !c.reconnectMu.TryLock() {
 		return
 	}
 	defer c.reconnectMu.Unlock()
 
-	c.logger.Warn("connection lost, attempting to reconnect")
+	if closeExtras {
+		c.logger.Warn("connection lost, attempting to reconnect")
+	}
 
 	// Capture stopCh generation for abort checks during this attempt cycle.
 	c.mu.Lock()
@@ -396,7 +553,9 @@ func (c *Client) reconnect() {
 	if c.transport != nil {
 		c.transport.Close()
 	}
-	c.closeExtraConnsLocked()
+	if closeExtras {
+		c.closeExtraConnsLocked()
+	}
 	c.channelMgr.CloseAll()
 	c.mu.Unlock()
 
@@ -504,13 +663,15 @@ func (c *Client) reconnect() {
 		go negotiator.ProactiveRefresh(refreshStop)
 		transport.StartKeepalive(15 * time.Second)
 
-		for _, extraPort := range c.config.Client.ExtraPorts {
-			c.connectExtraPort(extraPort)
+		if closeExtras {
+			for _, extraPort := range c.config.Client.ExtraPorts {
+				c.connectExtraPort(extraPort)
+			}
 		}
 
 		// Refresh routes outside mu (netstat/route are slow): re-resolves the
 		// host-route gateway — covers DHCP/gateway changes after sleep/roam.
-		if c.routeManager != nil {
+		if refreshRoutes && c.routeManager != nil {
 			if err := c.routeManager.SaveAndSetup(); err != nil {
 				c.logger.Warn("route refresh after reconnect failed", zap.Error(err))
 			}
@@ -578,6 +739,11 @@ func (c *Client) stopLocked() {
 		c.tunIface.Close()
 		c.tunClosed = true
 	}
+
+	// Rotation loops of this generation exit on the closed stopCh; reset the
+	// bookkeeping so a Stop→Start cycle can spawn fresh ones.
+	c.rotMainStarted = false
+	c.rotExtras = nil
 
 	c.logger.Info("client stopped")
 }

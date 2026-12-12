@@ -27,6 +27,7 @@ type App struct {
 	throttle      *ThrottleDetector
 	contentTabs   *fyne.Container
 	mainStatus    *canvas.Text
+	errStatus     *canvas.Text
 	monTotalIn    *canvas.Text
 	monTotalOut   *canvas.Text
 	monChannels   *canvas.Text

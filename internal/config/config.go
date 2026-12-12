@@ -44,6 +44,12 @@ type ClientConfig struct {
 	// per-user default (note: under sudo HOME=/var/root, so the default
 	// lands in root's profile — set an explicit path to pin it).
 	LockPath string `yaml:"lock_path"`
+	// RotateMinutes: planned reconnection period (0 = off). Each transport
+	// (main + every extra port) restarts on its OWN randomized schedule
+	// (rotate_jitter), so session durations never line up — long-lived
+	// flows are less obvious to ISP DPI.
+	RotateMinutes int     `yaml:"rotate_minutes"`
+	RotateJitter  float64 `yaml:"rotate_jitter"`
 }
 
 type ChannelsConfig struct {
@@ -102,7 +108,8 @@ func DefaultConfig() *Config {
 			TUNAddr:     "10.8.0.2",
 			TUNNetmask:  "255.255.255.0",
 			MTU:         1280,
-			AutoConnect: true,
+			AutoConnect:  true,
+			RotateJitter: 0.3,
 		},
 		Channels: ChannelsConfig{
 			MinRead:     2,
