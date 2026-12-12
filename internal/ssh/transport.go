@@ -157,7 +157,12 @@ func (t *Transport) Connect() error {
 		sshTarget = dialAddr // log/ssh handshake against the TLS endpoint
 	}
 
+	// Bound the SSH handshake: a hung banner/KEX (blackholed path) used to
+	// block dialExtra for minutes while holding the reconcile lock — that was
+	// the "channels appear only after ~2 minutes" stall.
+	upper.SetDeadline(time.Now().Add(15 * time.Second))
 	sshConn, chans, reqs, err := ssh.NewClientConn(upper, sshTarget, t.config)
+	upper.SetDeadline(time.Time{})
 	if err != nil {
 		upper.Close()
 		return fmt.Errorf("failed to establish SSH connection: %w", err)
