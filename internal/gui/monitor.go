@@ -30,21 +30,22 @@ type monitorUI struct {
 	prevTime      time.Time
 	sparkData     [sparklineLen]float64
 	sparkIdx      int
-	prevStats     map[uint16]channelSnapshot
 	prevErr       map[string]uint64 // per-channel error counters → problem coloring
 }
 
-type channelSnapshot struct {
-	id        uint16
-	chType    string
+// portSnapshot aggregates one transport (one port): the monitor draws ONE
+// gauge per port — "8R/4W" style counts live per port, colored red while
+// that port misbehaves.
+type portSnapshot struct {
 	label     string // "SSH:2223" / "TLS:8443"
-	createdAt time.Time
-	problem   bool // new errors since last tick → gauge turns red
+	tls       bool
+	problem   bool // any channel on this port got new errors this tick
+	readN     int
+	writeN    int
 	bytesIn   uint64
 	bytesOut  uint64
-	pktsIn    uint64
-	pktsOut   uint64
 	errors    uint64
+	createdAt time.Time // oldest channel ≈ connection lifetime
 }
 
 func (a *App) createMonitorTab() fyne.CanvasObject {
@@ -59,7 +60,6 @@ func (a *App) createMonitorTab() fyne.CanvasObject {
 		statsLabel:    canvas.NewText("ERR:0  RETR:0  DROP_IN:0  DROP_OUT:0", neonGreen),
 		throttleLabel: canvas.NewText("THROTTLE: NONE", neonGreen),
 		prevTime:      time.Now(),
-		prevStats:     make(map[uint16]channelSnapshot),
 		prevErr:       make(map[string]uint64),
 	}
 
@@ -142,32 +142,15 @@ func (a *App) refreshMonitor(m *monitorUI) {
 		return
 	}
 
-	mgrStats, _ := stats["manager_stats"].(map[string]interface{})
-	var activeRead, activeWrite int
-	var totalCreated, totalClosed uint64
-	if mgrStats != nil {
-		activeRead, _ = mgrStats["active_read"].(int)
-		activeWrite, _ = mgrStats["active_write"].(int)
-		totalCreated, _ = mgrStats["total_created"].(uint64)
-		totalClosed, _ = mgrStats["total_closed"].(uint64)
-	}
-
-	if a.monChannels != nil {
-		lifecycle := ""
-		if totalCreated > 0 || totalClosed > 0 {
-			lifecycle = fmt.Sprintf(" (+%d/-%d)", totalCreated, totalClosed)
-		}
-		a.monChannels.Text = fmt.Sprintf("R%d / W%d%s", activeRead, activeWrite, lifecycle)
-		a.monChannels.Refresh()
-	}
-
-	// Per-channel view across ALL transports (plain SSH + TLS).
+	// Per-channel view across ALL transports (plain SSH + TLS), grouped
+	// into ONE row/gauge per port.
 	infos := c.ChannelInfo()
 
 	var tIn, tOut uint64
 	var totalErrors, totalRetransmits uint64
-	var snapshots []channelSnapshot
 	nextPrevErr := make(map[string]uint64, len(infos))
+	var ports []portSnapshot
+	portIdx := map[string]int{}
 
 	for _, info := range infos {
 		st := info.Stats
@@ -180,19 +163,43 @@ func (a *App) refreshMonitor(m *monitorUI) {
 			problem = true // this channel alone is misbehaving
 		}
 		nextPrevErr[info.Key] = st.Errors
-		chType := "R"
-		if info.ChType == channel.ChannelWrite {
-			chType = "W"
+
+		idx, ok := portIdx[info.Label]
+		if !ok {
+			idx = len(ports)
+			portIdx[info.Label] = idx
+			ports = append(ports, portSnapshot{
+				label: info.Label,
+				tls:   len(info.Label) >= 4 && info.Label[:4] == "TLS:",
+			})
 		}
-		snapshots = append(snapshots, channelSnapshot{
-			id: info.ID, chType: chType, label: info.Label,
-			createdAt: info.CreatedAt, problem: problem,
-			bytesIn: st.BytesRecv, bytesOut: st.BytesSent,
-			pktsIn: st.PacketsRecv, pktsOut: st.PacketsSent,
-			errors: st.Errors,
-		})
+		ps := &ports[idx]
+		if info.ChType == channel.ChannelRead {
+			ps.readN++
+		} else {
+			ps.writeN++
+		}
+		ps.bytesIn += st.BytesRecv
+		ps.bytesOut += st.BytesSent
+		ps.errors += st.Errors
+		if problem {
+			ps.problem = true
+		}
+		if !info.CreatedAt.IsZero() && (ps.createdAt.IsZero() || info.CreatedAt.Before(ps.createdAt)) {
+			ps.createdAt = info.CreatedAt
+		}
 	}
 	m.prevErr = nextPrevErr
+
+	if a.monChannels != nil {
+		totalR, totalW := 0, 0
+		for _, ps := range ports {
+			totalR += ps.readN
+			totalW += ps.writeN
+		}
+		a.monChannels.Text = fmt.Sprintf("%d ports · R%d / W%d", len(ports), totalR, totalW)
+		a.monChannels.Refresh()
+	}
 
 	if a.throttle != nil && len(infos) > 0 {
 		for _, info := range infos {
@@ -266,13 +273,9 @@ func (a *App) refreshMonitor(m *monitorUI) {
 	}
 
 	var readLoad, writeLoad float64
-	for _, s := range snapshots {
-		total := float64(s.bytesIn + s.bytesOut)
-		if s.chType == "R" {
-			readLoad += total
-		} else {
-			writeLoad += total
-		}
+	for _, ps := range ports {
+		readLoad += float64(ps.bytesIn)
+		writeLoad += float64(ps.bytesOut)
 	}
 	totalAll := readLoad + writeLoad
 	if totalAll > 0 {
@@ -289,38 +292,11 @@ func (a *App) refreshMonitor(m *monitorUI) {
 		m.writeBar.SetValue(0)
 	}
 
-	var readSnaps, writeSnaps []channelSnapshot
-	for _, snap := range snapshots {
-		if snap.chType == "R" {
-			readSnaps = append(readSnaps, snap)
-		} else {
-			writeSnaps = append(writeSnaps, snap)
-		}
-	}
-
 	m.channelList.Objects = nil
-
-	maxLen := len(readSnaps)
-	if len(writeSnaps) > maxLen {
-		maxLen = len(writeSnaps)
-	}
-
-	for i := 0; i < maxLen; i++ {
-		var left, right fyne.CanvasObject
-		if i < len(readSnaps) {
-			left = a.makeChannelCompact(readSnaps[i], uint64(totalAll), neonCyan)
-		} else {
-			left = canvas.NewText("", nil)
-		}
-		if i < len(writeSnaps) {
-			right = a.makeChannelCompact(writeSnaps[i], uint64(totalAll), neonMagenta)
-		} else {
-			right = canvas.NewText("", nil)
-		}
+	for _, ps := range ports {
 		m.channelList.Objects = append(m.channelList.Objects,
-			container.NewGridWithColumns(2, left, right))
+			a.makePortRow(ps, uint64(totalAll)))
 	}
-
 	m.channelList.Refresh()
 }
 
@@ -342,41 +318,47 @@ func fmtThroughput(bps float64) string {
 	}
 }
 
-func (a *App) makeChannelCompact(snap channelSnapshot, totalAll uint64, accent color.Color) fyne.CanvasObject {
+func (a *App) makePortRow(p portSnapshot, totalAll uint64) fyne.CanvasObject {
+	// Accent = transport type (SSH cyan / TLS magenta); RED while this port
+	// misbehaves (new errors) — back to accent when the problem goes away.
+	accent := neonCyan
+	if p.tls {
+		accent = neonMagenta
+	}
+	if p.problem {
+		accent = dangerRed
+	}
+
 	var util float64
 	if totalAll > 0 {
-		util = float64(snap.bytesIn+snap.bytesOut) / float64(totalAll) * 100
+		util = float64(p.bytesIn+p.bytesOut) / float64(totalAll) * 100
 	}
-
-	// Gauge: accent color normally, RED while this channel has problems
-	// (new errors this tick) — back to accent when the problem goes away.
 	bar := NewColoredBar(util/100, accent)
-	if snap.problem {
-		bar.SetColor(dangerRed)
-	}
 
-	// Port/type label: #02 R · TLS:8443
-	idText := canvas.NewText(fmt.Sprintf("#%02d %s · %s", snap.id, snap.chType, snap.label), accent)
-	idText.TextSize = 10
-	idText.TextStyle = fyne.TextStyle{Bold: true, Monospace: true}
+	labelText := canvas.NewText(p.label, accent)
+	labelText.TextSize = 11
+	labelText.TextStyle = fyne.TextStyle{Bold: true, Monospace: true}
 
 	errStr := ""
-	if snap.errors > 0 {
-		errStr = fmt.Sprintf(" E:%d", snap.errors)
+	if p.errors > 0 {
+		errStr = fmt.Sprintf(" · E:%d", p.errors)
 	}
 	uptimeStr := ""
-	if !snap.createdAt.IsZero() {
-		uptimeStr = fmt.Sprintf(" · ⌁%s", fmtDur(time.Since(snap.createdAt)))
+	if !p.createdAt.IsZero() {
+		uptimeStr = fmt.Sprintf(" · ⌁%s", fmtDur(time.Since(p.createdAt)))
 	}
-	trafficText := canvas.NewText(
-		fmt.Sprintf("IN:%s OUT:%s %d/%d%s%s",
-			fmtBytes(snap.bytesIn), fmtBytes(snap.bytesOut),
-			snap.pktsIn, snap.pktsOut, errStr, uptimeStr),
+	caption := canvas.NewText(
+		fmt.Sprintf("R%d/W%d · IN:%s OUT:%s%s%s",
+			p.readN, p.writeN,
+			fmtBytes(p.bytesIn), fmtBytes(p.bytesOut),
+			errStr, uptimeStr),
 		textGrey)
-	trafficText.TextSize = 10 // was 9 — one step bigger
+	caption.TextSize = 10
 
-	top := container.NewHBox(idText, trafficText)
-	return container.NewVBox(top, bar)
+	return container.NewVBox(
+		container.NewHBox(labelText, caption),
+		bar,
+	)
 }
 
 // channelKeyHash maps the unique channel key onto the throttle detector's

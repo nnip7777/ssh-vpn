@@ -1,8 +1,8 @@
 server:
     listen_addr: 0.0.0.0
     listen_port: 2222
-    extra_ports: [2223, 2224, 2225]
-    tls_ports: [8443, 9443, 10443]
+    extra_ports: [2223, 2224, 2225, 2226, 2227, 2228, 2229]
+    tls_ports: [8443, 9443, 10443, 11443]
     tls_cert: tls_cert.pem
     tls_key: tls_key.pem
     max_clients: 100

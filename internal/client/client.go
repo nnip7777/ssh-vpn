@@ -376,6 +376,7 @@ func (c *Client) Connect() error {
 		close(c.refreshStop)
 	}
 	c.refreshStop = make(chan struct{})
+	negotiator.SetMonitorStop(c.refreshStop)
 	go negotiator.MonitorChannels(c.config.Channels.HealthCheck)
 	go negotiator.ProactiveRefresh(c.refreshStop)
 
@@ -475,6 +476,7 @@ func (c *Client) dialExtra(port int, useTLS bool) (*extraConn, error) {
 	}
 
 	refreshStop := make(chan struct{})
+	negotiator.SetMonitorStop(refreshStop)
 	go negotiator.MonitorChannels(c.config.Channels.HealthCheck)
 	go negotiator.ProactiveRefresh(refreshStop)
 
@@ -930,6 +932,7 @@ func (c *Client) reconnectEx(closeExtras, refreshRoutes bool, dialPort int) {
 		// transport swaps (extras kept it pumping during the rebuild).
 		c.mu.Unlock()
 
+		negotiator.SetMonitorStop(refreshStop)
 		go negotiator.MonitorChannels(c.config.Channels.HealthCheck)
 		go negotiator.ProactiveRefresh(refreshStop)
 		transport.SetKeepaliveJitter(c.config.Client.KeepaliveJitter)

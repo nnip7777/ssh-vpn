@@ -197,6 +197,15 @@ type ChannelNegotiator struct {
 	refreshInterval  time.Duration
 	refreshJitter    float64
 	label            string // owning transport, e.g. "SSH:2223" / "TLS:8443"
+	stopMon          <-chan struct{}
+}
+
+// SetMonitorStop makes MonitorChannels exit when ch closes — without this,
+// every reconnect leaked a monitor goroutine that lived forever.
+func (cn *ChannelNegotiator) SetMonitorStop(ch <-chan struct{}) {
+	cn.deathMu.Lock()
+	cn.stopMon = ch
+	cn.deathMu.Unlock()
 }
 
 // SetLabel sets the owning-transport label stamped onto every channel this
@@ -303,8 +312,16 @@ func (cn *ChannelNegotiator) MonitorChannels(interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	for range ticker.C {
-		cn.checkAndAdjustChannels()
+	for {
+		cn.deathMu.Lock()
+		stop := cn.stopMon
+		cn.deathMu.Unlock()
+		select {
+		case <-ticker.C:
+			cn.checkAndAdjustChannels()
+		case <-stop: // nil channel blocks here forever → ticker keeps running
+			return
+		}
 	}
 }
 

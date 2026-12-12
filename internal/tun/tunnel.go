@@ -54,13 +54,13 @@ type Tunnel struct {
 func NewTunnel(iface *Interface, channels channel.Provider, compressor compress.Compressor, mtu int, logger *zap.Logger) *Tunnel {
 	bal := balancer.NewBalancer(channels, balancer.StrategyWeightedRoundRobin, logger)
 	return &Tunnel{
-		iface:      iface,
-		channels:   channels,
-		balancer:   bal,
-		compressor: compressor,
-		mtu:        mtu,
-		logger:     logger,
-		stopCh:     make(chan struct{}),
+		iface:        iface,
+		channels:     channels,
+		balancer:     bal,
+		compressor:   compressor,
+		mtu:          mtu,
+		logger:       logger,
+		stopCh:       make(chan struct{}),
 		toChannels:   make(chan []byte, 8192),
 		fromChannels: make(chan []byte, 8192),
 	}
@@ -205,6 +205,9 @@ func (t *Tunnel) readFromChannels() {
 }
 
 func (t *Tunnel) readFromChannel(ch *channel.Channel) {
+	// Remove the channel from the Set when the reader exits — otherwise
+	// dead channels linger in the monitor until the next reconnect.
+	defer t.channels.Drop(ch)
 	for {
 		bufp := getBuf()
 		buf := (*bufp)[:t.mtu+100]
