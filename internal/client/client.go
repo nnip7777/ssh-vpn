@@ -62,6 +62,9 @@ type Client struct {
 	extraMu    sync.Mutex
 	extraConns []*extraConn
 
+	// reconcileMu serializes reconcileDataConns passes (timer + async calls).
+	reconcileMu sync.Mutex
+
 	// Planned-rotation bookkeeping (guarded by mu): one main loop and one
 	// loop per extra port per client generation — reset on Stop.
 	rotMainStarted bool
@@ -410,10 +413,14 @@ func (c *Client) Connect() error {
 		}
 	}
 
-	// Data connections (plain extras + TLS data conns, minus the port main
-	// owns) — reconciled now and every30s afterwards (self-healing).
-	c.reconcileDataConns()
-	go c.reconcileLoop()
+	// Data connections are reconciled ASYNC: main connects in ~1-2s, Start()
+	// runs immediately (monitor shows the first channel right away), extras
+	// and TLS data conns fill in over the next seconds — blocking here made
+	// the window empty for15-60s (serial dials, TLS timeouts).
+	go func() {
+		c.reconcileDataConns()
+		c.reconcileLoop()
+	}()
 
 	c.logger.Info("connected to server")
 	return nil
@@ -622,6 +629,9 @@ func (c *Client) mainOwnsPort(port int) bool {
 // evicted. Called at connect, after every reconnect/rotation, and every30s —
 // this is what self-heals a DOWN port within ≤30s.
 func (c *Client) reconcileDataConns() {
+	c.reconcileMu.Lock()
+	defer c.reconcileMu.Unlock()
+
 	c.mu.Lock()
 	if !c.running || c.stopChClosedLocked() {
 		c.mu.Unlock()
@@ -1071,9 +1081,9 @@ func (c *Client) reconnectEx(closeExtras, refreshRoutes bool, dialPort int) {
 			// Fresh sessions for every extra port after a full recovery.
 			c.closeExtraConnsLocked()
 		}
-		// Reconcile around main's (possibly new) endpoint: fill vacated
-		// ports, evict the duplicate on the port main now owns.
-		c.reconcileDataConns()
+		// Reconcile around main's (possibly new) endpoint — async so the
+		// recovered main transport starts carrying traffic immediately.
+		go c.reconcileDataConns()
 
 		// Refresh routes outside mu (netstat/route are slow): re-resolves the
 		// host-route gateway — covers DHCP/gateway changes after sleep/roam.
@@ -1191,11 +1201,13 @@ func (c *Client) channelPlanFor(port int, useTLS bool) (reads, writes int) {
 
 // TransportStatus is the monitor's stable port list: rows exist as long as
 // the transport object does (a port mid-rebuild shows red instead of
-// vanishing from the list).
+// vanishing from the list). Connecting = planned in config but not dialed
+// yet (startup / async reconcile) — shown neutral, not red.
 type TransportStatus struct {
-	Label string // "SSH:2223" / "TLS:8443"
-	Alive bool
-	Role  string // "R" or "W" — this port's single channel type
+	Label      string // "SSH:2223" / "TLS:8443"
+	Alive      bool
+	Role       string // "R" or "W" — this port's single channel type
+	Connecting bool
 }
 
 // Transports lists main + every extra connection (deduped by label).
@@ -1239,6 +1251,38 @@ func (c *Client) Transports() []TransportStatus {
 		if !merged {
 			out = append(out, st)
 		}
+	}
+	// Planned ports not yet dialed (startup, async reconcile) — so the
+	// monitor shows the full12-row layout from the first tick instead of
+	// an empty window.
+	have := map[string]bool{}
+	for _, st := range out {
+		have[st.Label] = true
+	}
+	addPlanned := func(port int, useTLS bool) {
+		lbl := fmt.Sprintf("SSH:%d", port)
+		if useTLS {
+			lbl = fmt.Sprintf("TLS:%d", port)
+		}
+		if have[lbl] {
+			return
+		}
+		_, w := c.channelPlanFor(port, useTLS)
+		role := "R"
+		if w > 0 {
+			role = "W"
+		}
+		out = append(out, TransportStatus{Label: lbl, Role: role, Connecting: true})
+	}
+	for _, p := range c.config.Client.ExtraPorts {
+		addPlanned(p, false)
+	}
+	if len(c.tlsPortList()) == 0 {
+		// TLS off → main dials the plain server port
+		addPlanned(c.config.Client.ServerPort, false)
+	}
+	for _, p := range c.tlsPortList() {
+		addPlanned(p, true)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Label < out[j].Label })
 	return out

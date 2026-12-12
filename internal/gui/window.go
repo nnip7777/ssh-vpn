@@ -386,8 +386,9 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 
 	// --- client.yaml settings (all editable here; file = fallback) ---
 	lockEntry := widget.NewEntry()
-	lockEntry.SetText(cli.LockPath)
-	lockEntry.PlaceHolder = "default: " + singlerun.Resolve("")
+	// Show the EFFECTIVE path (resolved default when not set in client.yaml)
+	// so it's obvious what will be used and can be pinned explicitly.
+	lockEntry.SetText(singlerun.Resolve(cli.LockPath))
 
 	rotMinEntry := widget.NewEntry()
 	rotMinEntry.SetText(fmt.Sprintf("%d", cli.RotateMinutes))

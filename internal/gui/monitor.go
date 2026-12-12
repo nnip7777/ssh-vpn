@@ -38,17 +38,18 @@ type monitorUI struct {
 // gauge per port — "8R/4W" style counts live per port, colored red while
 // that port misbehaves.
 type portSnapshot struct {
-	label     string // "SSH:2223" / "TLS:8443"
-	role      string // "R" or "W" — this port's single channel type
-	alive     bool
-	problem   bool // errors/throttle/down/rebuild → gauge red
-	readN     int
-	writeN    int
-	bytesIn   uint64
-	bytesOut  uint64
-	errors    uint64
-	createdAt time.Time // oldest channel ≈ connection lifetime
-	reason    string    // WHY the gauge is red (logged on transition)
+	label      string // "SSH:2223" / "TLS:8443"
+	role       string // "R" or "W" — this port's single channel type
+	alive      bool
+	connecting bool // planned in config, not dialed yet — neutral, not red
+	problem    bool // errors/throttle/down/rebuild → gauge red
+	readN      int
+	writeN     int
+	bytesIn    uint64
+	bytesOut   uint64
+	errors     uint64
+	createdAt  time.Time // oldest channel ≈ connection lifetime
+	reason     string    // WHY the gauge is red (logged on transition)
 }
 
 func (a *App) createMonitorTab() fyne.CanvasObject {
@@ -238,6 +239,8 @@ func (a *App) refreshMonitor(m *monitorUI) {
 			pg = copied
 		}
 		switch {
+		case tr.Connecting && !tr.Alive:
+			pg.connecting = true // startup / async dial — wait, not an error
 		case !tr.Alive:
 			pg.problem = true
 			pg.reason = "соединение оборвано (transport down)"
@@ -430,9 +433,12 @@ func (a *App) makeGaugeRow(p portSnapshot, totalAll uint64) fyne.CanvasObject {
 		traffic = fmt.Sprintf("OUT:%s", fmtBytes(p.bytesOut))
 	}
 	meta := fmt.Sprintf("%s%d", dir, dirN)
-	if !p.alive {
+	switch {
+	case p.connecting:
+		meta += " · connect…"
+	case !p.alive:
 		meta += " · DOWN"
-	} else if p.readN+p.writeN == 0 {
+	case p.readN+p.writeN == 0:
 		meta += " · rebuild…"
 	}
 	if p.errors > 0 {
