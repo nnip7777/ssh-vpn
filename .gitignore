@@ -37,3 +37,8 @@ authorized_keys
 
 # Tmp
 tmp/
+/server-linux/
+/client-macos/
+/client-linux/
+/client-windows/
+/*.tar.gz
