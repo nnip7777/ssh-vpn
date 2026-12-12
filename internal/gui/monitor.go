@@ -31,6 +31,7 @@ type monitorUI struct {
 	sparkData     [sparklineLen]float64
 	sparkIdx      int
 	prevErr       map[string]uint64 // per-channel error counters → problem coloring
+	prevProblem   map[string]string // label → reason of last red state (edge logging)
 }
 
 // portSnapshot aggregates one transport (one port): the monitor draws ONE
@@ -47,6 +48,7 @@ type portSnapshot struct {
 	bytesOut  uint64
 	errors    uint64
 	createdAt time.Time // oldest channel ≈ connection lifetime
+	reason    string    // WHY the gauge is red (logged on transition)
 }
 
 func (a *App) createMonitorTab() fyne.CanvasObject {
@@ -62,6 +64,7 @@ func (a *App) createMonitorTab() fyne.CanvasObject {
 		throttleLabel: canvas.NewText("THROTTLE: NONE", neonGreen),
 		prevTime:      time.Now(),
 		prevErr:       make(map[string]uint64),
+		prevProblem:   make(map[string]string),
 	}
 
 	a.monUI = m
@@ -81,12 +84,22 @@ func (a *App) createMonitorTab() fyne.CanvasObject {
 		container.NewHBox(m.writeLabel, m.writeBar),
 	)
 
+	// Explicit column headers: LEFT = read channels, RIGHT = write channels
+	// (not SSH vs TLS — each column mixes both protocols).
+	colRead := canvas.NewText("◀ ЧТЕНИЕ (R)", neonCyan)
+	colRead.TextSize = 12
+	colRead.TextStyle = fyne.TextStyle{Bold: true}
+	colWrite := canvas.NewText("ЗАПИСЬ (W) ▶", neonMagenta)
+	colWrite.TextSize = 12
+	colWrite.TextStyle = fyne.TextStyle{Bold: true}
+	colHeader := container.NewGridWithColumns(2, colRead, colWrite)
+
 	sparkRow := container.NewBorder(nil, nil, m.sparkLabel, nil, m.sparkLine)
 
 	go a.monitorLoop(m)
 
 	return container.NewBorder(
-		container.NewVBox(barRow, sparkRow, m.statsLabel, m.throttleLabel),
+		container.NewVBox(barRow, sparkRow, m.statsLabel, m.throttleLabel, colHeader),
 		nil, nil, nil,
 		m.channelList,
 	)
@@ -152,8 +165,9 @@ func (a *App) refreshMonitor(m *monitorUI) {
 	var totalErrors, totalRetransmits uint64
 	nextPrevErr := make(map[string]uint64, len(infos))
 	byLabel := map[string]*portSnapshot{}
-	problemLabels := map[string]bool{}
+	errDelta := map[string]uint64{}
 	throttleBad := map[string]bool{}
+	throttleReason := map[string]string{}
 
 	for _, info := range infos {
 		st := info.Stats
@@ -162,7 +176,7 @@ func (a *App) refreshMonitor(m *monitorUI) {
 		totalErrors += st.Errors
 		totalRetransmits += st.Retransmits
 		if prev, had := m.prevErr[info.Key]; had && st.Errors > prev {
-			problemLabels[info.Label] = true
+			errDelta[info.Label] += st.Errors - prev
 		}
 		nextPrevErr[info.Key] = st.Errors
 
@@ -195,7 +209,9 @@ func (a *App) refreshMonitor(m *monitorUI) {
 					fmt.Sprintf("[%s] %s (%.0f→%.0f B/s)", e.Level, e.Reason, e.Before, e.After))
 			}
 			if len(events) > 0 {
-				throttleBad[info.Label] = true // culprit port for red gauge
+				throttleBad[info.Label] = true
+				e := events[len(events)-1]
+				throttleReason[info.Label] = fmt.Sprintf("%s: %s", e.Level, e.Reason)
 			}
 		}
 		overall := a.throttle.GetOverallLevel()
@@ -221,11 +237,25 @@ func (a *App) refreshMonitor(m *monitorUI) {
 			copied.alive = tr.Alive
 			pg = copied
 		}
-		if problemLabels[tr.Label] || throttleBad[tr.Label] || !tr.Alive {
+		switch {
+		case !tr.Alive:
 			pg.problem = true
+			pg.reason = "соединение оборвано (transport down)"
+		case pg.readN+pg.writeN == 0:
+			pg.problem = true
+			pg.reason = "пересборка: канал ещё не открыт"
+		case errDelta[tr.Label] > 0:
+			pg.problem = true
+			pg.reason = fmt.Sprintf("новые ошибки канала: +%d", errDelta[tr.Label])
+		case throttleBad[tr.Label]:
+			pg.problem = true
+			pg.reason = "throttle → " + throttleReason[tr.Label]
 		}
-		if tr.Alive && pg.readN+pg.writeN == 0 {
-			pg.problem = true // rebuilding — transport up, channel not yet
+		if pg.problem && m.prevProblem[tr.Label] == "" {
+			// Edge: log WHY the port turned red (once, not every tick).
+			a.LogWarn("MONITOR", tr.Label, "покраснел: "+pg.reason)
+		} else if !pg.problem && m.prevProblem[tr.Label] != "" {
+			a.LogInfo("MONITOR", tr.Label, "восстановлен ✓")
 		}
 		if tr.Role == "W" {
 			writeRows = append(writeRows, pg)
@@ -233,6 +263,14 @@ func (a *App) refreshMonitor(m *monitorUI) {
 			readRows = append(readRows, pg)
 		}
 	}
+	// remember edges for the next tick (drop vanished transports)
+	nextProblem := make(map[string]string, len(transports))
+	for _, tr := range transports {
+		if pg := findPort(readRows, writeRows, tr.Label); pg != nil && pg.problem {
+			nextProblem[tr.Label] = pg.reason
+		}
+	}
+	m.prevProblem = nextProblem
 
 	if a.monChannels != nil {
 		totalR, totalW := 0, 0
@@ -377,8 +415,12 @@ func (a *App) makeGaugeRow(p portSnapshot, totalAll uint64) fyne.CanvasObject {
 	// Big gauge; fill = current utilization share.
 	bar := NewColoredBar(util/100, accent)
 
+	fs := float32(11)
+	if a.config != nil && a.config.Client.MonitorFontSize >= 9 && a.config.Client.MonitorFontSize <= 24 {
+		fs = float32(a.config.Client.MonitorFontSize)
+	}
 	labelText := canvas.NewText(p.label, accent)
-	labelText.TextSize = 11
+	labelText.TextSize = fs + 1
 	labelText.TextStyle = fyne.TextStyle{Bold: true, Monospace: true}
 
 	dir, dirN := "R", p.readN
@@ -401,10 +443,24 @@ func (a *App) makeGaugeRow(p portSnapshot, totalAll uint64) fyne.CanvasObject {
 	}
 	meta += " · " + traffic
 	metaText := canvas.NewText(meta, textGrey)
-	metaText.TextSize = 10
+	metaText.TextSize = fs // configurable via Settings → monitor_font_size
 
 	// gauge on top, caption UNDER it
 	return container.NewVBox(bar, container.NewHBox(labelText, metaText))
+}
+
+func findPort(read, write []portSnapshot, label string) *portSnapshot {
+	for i := range read {
+		if read[i].label == label {
+			return &read[i]
+		}
+	}
+	for i := range write {
+		if write[i].label == label {
+			return &write[i]
+		}
+	}
+	return nil
 }
 
 // channelKeyHash maps the unique channel key onto the throttle detector's

@@ -430,6 +430,16 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 	tlsSNIEntry.SetText(cli.TLSSNI)
 	tlsSNIEntry.PlaceHolder = "whitelisted domain, e.g. www.yandex.ru"
 
+	fontEntry := widget.NewEntry()
+	{
+		fs := cli.MonitorFontSize
+		if fs == 0 {
+			fs = 11
+		}
+		fontEntry.SetText(fmt.Sprintf("%d", fs))
+	}
+	fontEntry.PlaceHolder = "9..24 (default 11)"
+
 	saveBtn := widget.NewButton("Save", func() {
 		port, err := strconv.Atoi(portEntry.Text)
 		if err != nil || port <= 0 || port > 65535 {
@@ -483,6 +493,12 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 			tlsPorts = append(tlsPorts, tp)
 		}
 
+		monFont, err := strconv.Atoi(fontEntry.Text)
+		if err != nil || monFont < 9 || monFont > 24 {
+			dialog.ShowError(fmt.Errorf("invalid monitor font size (9..24): %q", fontEntry.Text), a.mainWin)
+			return
+		}
+
 		old := a.config.Client
 		oldTLSPorts := fmt.Sprint(old.TLSPorts)
 		if old.TLSPort > 0 {
@@ -508,6 +524,7 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 		a.config.Client.TLSFingerprint = tlsFPEmtry.Text
 		a.config.Client.TLSMimicry = tlsMimicryCheck.Checked
 		a.config.Client.TLSSNI = tlsSNIEntry.Text
+		a.config.Client.MonitorFontSize = monFont
 
 		if a.configPath != "" {
 			if err := config.Save(a.configPath, a.config); err != nil {
@@ -576,6 +593,11 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 		widget.NewSeparator(),
 		helpHeading("TLS (SSH-over-TLS)"),
 		tlsForm,
+		widget.NewSeparator(),
+		helpHeading("МОНИТОР"),
+		widget.NewForm(
+			widget.NewFormItem("Font size", fontEntry),
+		),
 		widget.NewSeparator(),
 	)
 	scroll := container.NewVScroll(body)

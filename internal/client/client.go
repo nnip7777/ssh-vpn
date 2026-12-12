@@ -410,14 +410,10 @@ func (c *Client) Connect() error {
 		}
 	}
 
-	for _, extraPort := range c.config.Client.ExtraPorts {
-		c.connectExtraPort(extraPort)
-	}
-	// Data-plane TLS connections: one per TLS port — all channels (plain
-	// SSH + TLS) share the Set, balancing traffic across everything.
-	for _, tp := range c.tlsPortList() {
-		c.connectTLSDataPort(tp)
-	}
+	// Data connections (plain extras + TLS data conns, minus the port main
+	// owns) — reconciled now and every30s afterwards (self-healing).
+	c.reconcileDataConns()
+	go c.reconcileLoop()
 
 	c.logger.Info("connected to server")
 	return nil
@@ -530,6 +526,17 @@ func (c *Client) connectOneExtra(port int, useTLS bool) {
 		return
 	}
 	c.extraMu.Lock()
+	for _, x := range c.extraConns {
+		if x.port == ec.port && x.tls == ec.tls && x.transport.IsConnected() {
+			// reconcile ↔ rotation race: a live conn for this port already exists
+			c.extraMu.Unlock()
+			close(ec.refreshStop)
+			ec.transport.Close()
+			c.logger.Info("skip duplicate extra conn",
+				zap.Int("port", port), zap.Bool("tls", useTLS))
+			return
+		}
+	}
 	c.extraConns = append(c.extraConns, ec)
 	c.extraMu.Unlock()
 	c.chanSet.Add(ec.channelMgr)
@@ -581,6 +588,110 @@ func randJittered(base time.Duration, jitter float64) time.Duration {
 	return time.Duration(float64(base) * (1 + (rand.Float64()*2-1)*jitter))
 }
 
+// removeExtra closes and forgets one extra connection (used by reconcile).
+func (c *Client) removeExtra(ec *extraConn) {
+	c.extraMu.Lock()
+	for i, x := range c.extraConns {
+		if x == ec {
+			c.extraConns = append(c.extraConns[:i], c.extraConns[i+1:]...)
+			break
+		}
+	}
+	c.extraMu.Unlock()
+	c.chanSet.Remove(ec.channelMgr)
+	close(ec.refreshStop)
+	ec.transport.Close()
+}
+
+// mainOwnsPort reports whether the MAIN transport currently carries the
+// given TLS port (its channel lives on the main connection — no data conn
+// may exist for that port, or the port would show two channels).
+func (c *Client) mainOwnsPort(port int) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.transport == nil {
+		return false
+	}
+	p, isTLS := c.transport.Endpoint()
+	return isTLS && p == port
+}
+
+// reconcileDataConns makes the set of data connections match the config:
+// every plain ExtraPorts and every TLS port (except the one main currently
+// owns) must have ONE live connection; dead ones are redialed, duplicates
+// evicted. Called at connect, after every reconnect/rotation, and every30s —
+// this is what self-heals a DOWN port within ≤30s.
+func (c *Client) reconcileDataConns() {
+	c.mu.Lock()
+	if !c.running || c.stopChClosedLocked() {
+		c.mu.Unlock()
+		return
+	}
+	var mainPort int
+	var mainTLS bool
+	if c.transport != nil {
+		mainPort, mainTLS = c.transport.Endpoint()
+	}
+	c.mu.Unlock()
+
+	c.extraMu.Lock()
+	extras := append([]*extraConn{}, c.extraConns...)
+	c.extraMu.Unlock()
+	have := map[string]*extraConn{}
+	for _, ec := range extras {
+		have[fmt.Sprintf("%d/%v", ec.port, ec.tls)] = ec
+	}
+
+	ensure := func(port int, useTLS bool) {
+		key := fmt.Sprintf("%d/%v", port, useTLS)
+		ec := have[key]
+		if ec != nil && ec.transport.IsConnected() {
+			return
+		}
+		if ec != nil {
+			c.logger.Warn("data connection dead — redialing",
+				zap.Int("port", port), zap.Bool("tls", useTLS))
+			c.removeExtra(ec)
+		}
+		if useTLS {
+			c.connectTLSDataPort(port)
+		} else {
+			c.connectExtraPort(port)
+		}
+	}
+
+	for _, p := range c.config.Client.ExtraPorts {
+		ensure(p, false)
+	}
+	for _, p := range c.tlsPortList() {
+		if mainTLS && p == mainPort {
+			// Main carries this port's single channel — evict the duplicate.
+			if ec := have[fmt.Sprintf("%d/true", p)]; ec != nil {
+				c.logger.Info("evicting duplicate data conn (main owns the port)",
+					zap.Int("port", p))
+				c.removeExtra(ec)
+			}
+			continue
+		}
+		ensure(p, true)
+	}
+}
+
+// reconcileLoop runs reconcileDataConns every30s for this client generation.
+func (c *Client) reconcileLoop() {
+	c.mu.Lock()
+	stopCh := c.stopCh
+	c.mu.Unlock()
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-time.After(30 * time.Second):
+		}
+		c.reconcileDataConns()
+	}
+}
+
 // rotateLoopMain restarts the MAIN transport on a randomized schedule so
 // session durations never line up across days/ports (ISP DPI sees flows of
 // "random" lifetime instead of a metronome). Shares reconnectMu with the
@@ -628,6 +739,9 @@ func (c *Client) rotateLoopExtra(port int, useTLS bool, base time.Duration, jitt
 		c.mu.Unlock()
 		if !alive {
 			return
+		}
+		if useTLS && c.mainOwnsPort(port) {
+			continue // main carries this port's channel — nothing to rotate
 		}
 		if !c.reconnectMu.TryLock() {
 			continue // a reconnect/rotation is in flight — try next cycle
@@ -956,13 +1070,10 @@ func (c *Client) reconnectEx(closeExtras, refreshRoutes bool, dialPort int) {
 		if closeExtras {
 			// Fresh sessions for every extra port after a full recovery.
 			c.closeExtraConnsLocked()
-			for _, extraPort := range c.config.Client.ExtraPorts {
-				c.connectExtraPort(extraPort)
-			}
-			for _, tp := range c.tlsPortList() {
-				c.connectTLSDataPort(tp)
-			}
 		}
+		// Reconcile around main's (possibly new) endpoint: fill vacated
+		// ports, evict the duplicate on the port main now owns.
+		c.reconcileDataConns()
 
 		// Refresh routes outside mu (netstat/route are slow): re-resolves the
 		// host-route gateway — covers DHCP/gateway changes after sleep/roam.

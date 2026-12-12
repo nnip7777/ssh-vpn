@@ -79,6 +79,8 @@ type ClientConfig struct {
 	// HTTPS". F1 (mimicry off) uses Go's standard TLS hello.
 	TLSMimicry bool   `yaml:"tls_mimicry"`
 	TLSSNI     string `yaml:"tls_sni"`
+	// MonitorFontSize: caption font under each gauge (label = size+1).
+	MonitorFontSize int `yaml:"monitor_font_size"`
 }
 
 type ChannelsConfig struct {
@@ -152,6 +154,7 @@ func DefaultConfig() *Config {
 			RotateRandomPort:   true,
 			KeepaliveJitter:    0.5,
 			RefreshJitter:      0.3,
+			MonitorFontSize:    11,
 		},
 		Channels: ChannelsConfig{
 			MinRead:     2,

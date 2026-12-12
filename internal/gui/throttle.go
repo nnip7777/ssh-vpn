@@ -272,7 +272,9 @@ func (td *ThrottleDetector) GetOverallLevel() ThrottleLevel {
 	defer td.mu.Unlock()
 
 	maxLevel := ThrottleNone
-	cutoff := time.Now().Add(-2 * time.Minute)
+	//30s: the global indicator must not stay red after the culprit port
+	// has already recovered (was2m — "порты нормальные, общий красный").
+	cutoff := time.Now().Add(-30 * time.Second)
 	for i := len(td.events) - 1; i >= 0; i-- {
 		if td.events[i].Time.Before(cutoff) {
 			break
