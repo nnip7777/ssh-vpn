@@ -234,6 +234,9 @@ func (c *Client) ReconnectNow() {
 
 // tlsPortList merges the legacy single tls_port with tls_ports (deduped).
 func (c *Client) tlsPortList() []int {
+	if !c.config.Client.TLSEnabled {
+		return nil // Settings → TLS enabled = off: plain SSH only
+	}
 	var out []int
 	add := func(p int) {
 		if p <= 0 {
@@ -291,12 +294,15 @@ func (c *Client) negotiateTLS(transport *sshtransport.Transport) {
 	if len(offered) == 0 {
 		return
 	}
-	if len(c.tlsPortList()) == 0 {
+	if c.config.Client.TLSEnabled && len(c.tlsPortList()) == 0 {
 		c.config.Client.TLSPorts = offered
 		c.logger.Info("server offers SSH-over-TLS — adopting tls_ports",
 			zap.Ints("ports", offered))
 		c.persistConfig()
 		return
+	}
+	if !c.config.Client.TLSEnabled {
+		return // TLS switch is off — ignore the server's offer
 	}
 	have := c.tlsPortList()
 	for _, p := range offered {

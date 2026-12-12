@@ -16,37 +16,37 @@ type Config struct {
 }
 
 type ServerConfig struct {
-	ListenAddr      string        `yaml:"listen_addr"`
-	ListenPort      int           `yaml:"listen_port"`
-	ExtraPorts      []int         `yaml:"extra_ports"`
-	MaxClients      int           `yaml:"max_clients"`
-	Password        string        `yaml:"password"`
-	TUNName         string        `yaml:"tun_name"`
-	TUNAddr         string        `yaml:"tun_addr"`
-	TUNNetmask      string        `yaml:"tun_netmask"`
-	MTU             int           `yaml:"mtu"`
-	VPNUsers        []string      `yaml:"vpn_users"`
+	ListenAddr string   `yaml:"listen_addr"`
+	ListenPort int      `yaml:"listen_port"`
+	ExtraPorts []int    `yaml:"extra_ports"`
+	MaxClients int      `yaml:"max_clients"`
+	Password   string   `yaml:"password"`
+	TUNName    string   `yaml:"tun_name"`
+	TUNAddr    string   `yaml:"tun_addr"`
+	TUNNetmask string   `yaml:"tun_netmask"`
+	MTU        int      `yaml:"mtu"`
+	VPNUsers   []string `yaml:"vpn_users"`
 	// TLS listener (F): >0 enables SSH-over-TLS on this port. Can be added
 	// to a RUNNING server via server.yaml (mtime watcher) — no restart.
 	// Cert/key files are auto-generated on first enable when missing.
-	TLSPort  int    `yaml:"tls_port"`   // legacy single port
-	TLSPorts []int  `yaml:"tls_ports"`  // several TLS ports (all listened at once)
+	TLSPort  int    `yaml:"tls_port"`  // legacy single port
+	TLSPorts []int  `yaml:"tls_ports"` // several TLS ports (all listened at once)
 	TLSCert  string `yaml:"tls_cert"`
 	TLSKey   string `yaml:"tls_key"`
 }
 
 type ClientConfig struct {
-	ServerAddr     string        `yaml:"server_addr"`
-	ServerPort     int           `yaml:"server_port"`
-	ExtraPorts     []int         `yaml:"extra_ports"`
-	Username       string        `yaml:"username"`
-	Password       string        `yaml:"password"`
-	PrivateKeyPath string        `yaml:"private_key_path"`
-	TUNName        string        `yaml:"tun_name"`
-	TUNAddr        string        `yaml:"tun_addr"`
-	TUNNetmask     string        `yaml:"tun_netmask"`
-	MTU            int           `yaml:"mtu"`
-	AutoConnect    bool          `yaml:"auto_connect"`
+	ServerAddr     string `yaml:"server_addr"`
+	ServerPort     int    `yaml:"server_port"`
+	ExtraPorts     []int  `yaml:"extra_ports"`
+	Username       string `yaml:"username"`
+	Password       string `yaml:"password"`
+	PrivateKeyPath string `yaml:"private_key_path"`
+	TUNName        string `yaml:"tun_name"`
+	TUNAddr        string `yaml:"tun_addr"`
+	TUNNetmask     string `yaml:"tun_netmask"`
+	MTU            int    `yaml:"mtu"`
+	AutoConnect    bool   `yaml:"auto_connect"`
 	// LockPath is the single-instance lock file. Read at startup; empty =
 	// per-user default (note: under sudo HOME=/var/root, so the default
 	// lands in root's profile — set an explicit path to pin it).
@@ -71,7 +71,8 @@ type ClientConfig struct {
 	// TLSPort >0: dial the server over TLS on this port (0 = plain SSH).
 	// TLSFingerprint (sha256 hex of the server cert) is TOFU-pinned on the
 	// first connect and then verified.
-	TLSPort        int    `yaml:"tls_port"` // legacy single port
+	TLSEnabled     bool   `yaml:"tls_enabled"` // master switch (Settings checkbox)
+	TLSPort        int    `yaml:"tls_port"`    // legacy single port
 	TLSPorts       []int  `yaml:"tls_ports"`
 	TLSFingerprint string `yaml:"tls_fingerprint"`
 	// TLSMimicry (F2): ClientHello shaped like Chrome via utls + ServerName
@@ -132,29 +133,30 @@ func Save(path string, cfg *Config) error {
 func DefaultConfig() *Config {
 	return &Config{
 		Server: ServerConfig{
-			ListenAddr:  "0.0.0.0",
-			ListenPort:  2222,
-			ExtraPorts:  []int{2223, 2224, 2225},
-			MaxClients:  100,
-			TUNName:     "ssh-vpn0",
-			TUNAddr:     "10.8.0.1",
-			TUNNetmask:  "255.255.255.0",
-			MTU:         1280,
-			VPNUsers:    []string{"vpnuser"},
+			ListenAddr: "0.0.0.0",
+			ListenPort: 2222,
+			ExtraPorts: []int{2223, 2224, 2225},
+			MaxClients: 100,
+			TUNName:    "ssh-vpn0",
+			TUNAddr:    "10.8.0.1",
+			TUNNetmask: "255.255.255.0",
+			MTU:        1280,
+			VPNUsers:   []string{"vpnuser"},
 		},
 		Client: ClientConfig{
-			ServerAddr:  "localhost",
-			ServerPort:  2222,
-			TUNName:     "ssh-vpn0",
-			TUNAddr:     "10.8.0.2",
-			TUNNetmask:  "255.255.255.0",
-			MTU:         1280,
-			AutoConnect:        true,
-			RotateJitter:       0.3,
-			RotateRandomPort:   true,
-			KeepaliveJitter:    0.5,
-			RefreshJitter:      0.3,
-			MonitorFontSize:    11,
+			ServerAddr:       "localhost",
+			ServerPort:       2222,
+			TUNName:          "ssh-vpn0",
+			TUNAddr:          "10.8.0.2",
+			TUNNetmask:       "255.255.255.0",
+			MTU:              1280,
+			AutoConnect:      true,
+			RotateJitter:     0.3,
+			RotateRandomPort: true,
+			KeepaliveJitter:  0.5,
+			RefreshJitter:    0.3,
+			MonitorFontSize:  11,
+			TLSEnabled:       true,
 		},
 		Channels: ChannelsConfig{
 			MinRead:     2,

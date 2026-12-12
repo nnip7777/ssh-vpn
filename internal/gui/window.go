@@ -420,6 +420,9 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 	}
 	tlsPortsEntry.PlaceHolder = "8443,9443,10443 (0/пусто = off)"
 
+	tlsEnabledCheck := widget.NewCheck("SSH-over-TLS (выкл = только обычный SSH)", nil)
+	tlsEnabledCheck.SetChecked(cli.TLSEnabled)
+
 	tlsFPEmtry := widget.NewEntry()
 	tlsFPEmtry.SetText(cli.TLSFingerprint)
 	tlsFPEmtry.PlaceHolder = "sha256 (auto-pinned on first connect)"
@@ -520,6 +523,7 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 		a.config.Client.RotateRandomPort = rotRandCheck.Checked
 		a.config.Client.KeepaliveJitter = kaJit
 		a.config.Client.RefreshJitter = refJit
+		a.config.Client.TLSEnabled = tlsEnabledCheck.Checked
 		a.config.Client.TLSPort = 0 // normalized into tls_ports
 		a.config.Client.TLSPorts = tlsPorts
 		a.config.Client.TLSFingerprint = tlsFPEmtry.Text
@@ -543,6 +547,7 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 			old.Password != a.config.Client.Password ||
 			old.PrivateKeyPath != a.config.Client.PrivateKeyPath ||
 			oldTLSPorts != newTLSPorts ||
+			old.TLSEnabled != a.config.Client.TLSEnabled ||
 			oldExtraPorts != fmt.Sprint(a.config.Client.ExtraPorts) ||
 			old.TLSFingerprint != a.config.Client.TLSFingerprint ||
 			old.TLSMimicry != a.config.Client.TLSMimicry ||
@@ -579,6 +584,7 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 		widget.NewFormItem("Refresh jitter", refreshJitterEntry),
 	)
 	tlsForm := widget.NewForm(
+		widget.NewFormItem("TLS enabled", tlsEnabledCheck),
 		widget.NewFormItem("TLS ports", tlsPortsEntry),
 		widget.NewFormItem("TLS fingerprint", tlsFPEmtry),
 		widget.NewFormItem("TLS mimicry", tlsMimicryCheck),
