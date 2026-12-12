@@ -905,9 +905,11 @@ func (c *Client) checkConnection() {
 }
 
 func (c *Client) reconnect() {
-	// Failure path: rebuild everything (main + extra ports), refresh routes,
-	// dial the configured main port (deterministic — recovery, not rotation).
-	c.reconnectEx(true, true, 0)
+	// Failure path: rebuild the MAIN transport and refresh routes, but keep
+	// still-alive extras (closeExtras=false) — reconcileDataConns redials the
+	// dead ones. Tearing down healthy extras on every main blip caused
+	// rebuild storms: reconnect → slower → keepalive timeout → reconnect…
+	c.reconnectEx(false, true, 0)
 }
 
 // reconnectEx rebuilds the main transport. closeExtras also rebuilds the

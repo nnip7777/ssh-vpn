@@ -300,6 +300,13 @@ func (t *Transport) StartKeepalive(interval time.Duration) {
 	t.keepaliveStop = make(chan struct{})
 
 	go func() {
+		// C9: bound SendRequest wait; but a SLOW link must not be mistaken
+		// for a dead one — require2 consecutive10s timeouts before drop
+		// (one timeout on a congested evening link triggered full rebuild
+		// loops: reconnect → slower → timeout → reconnect…).
+		const replyTimeout = 10 * time.Second
+		const strikesToDrop = 2
+		strikes := 0
 		for {
 			// B: random interval each cycle (15s ± jitter) + random payload
 			// size — kills the metronome timing/size signature.
@@ -318,9 +325,6 @@ func (t *Transport) StartKeepalive(interval time.Duration) {
 			if conn == nil {
 				return
 			}
-			// C9: SendRequest waits for the reply with no timeout of its
-			// own — on a blackholed connection it blocked forever and the
-			// conn was never marked dead. Bound the wait to 5s.
 			type kres struct {
 				ok  bool
 				err error
@@ -333,16 +337,22 @@ func (t *Transport) StartKeepalive(interval time.Duration) {
 			}()
 			select {
 			case res := <-resCh:
+				strikes = 0
 				if res.err != nil || !res.ok {
 					t.logger.Warn("SSH keepalive failed, connection may be dead",
 						zap.Error(res.err), zap.Bool("reply", res.ok))
 					t.dropConn()
 					return
 				}
-			case <-time.After(5 * time.Second):
-				t.logger.Warn("SSH keepalive reply timeout, dropping connection")
-				t.dropConn()
-				return
+			case <-time.After(replyTimeout):
+				strikes++
+				t.logger.Warn("SSH keepalive reply timeout",
+					zap.Int("strikes", strikes), zap.Int("need", strikesToDrop))
+				if strikes >= strikesToDrop {
+					t.logger.Warn("keepalive timeout repeated — dropping connection")
+					t.dropConn()
+					return
+				}
 			case <-t.keepaliveStop:
 				return
 			}
