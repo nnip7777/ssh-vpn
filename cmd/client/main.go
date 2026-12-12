@@ -66,6 +66,7 @@ func main() {
 	if err != nil {
 		logger.Fatal("failed to create client", zap.Error(err))
 	}
+	c.SetConfigPath(*configPath)
 
 	if err := c.Connect(); err != nil {
 		logger.Fatal("failed to connect to server", zap.Error(err))

@@ -20,15 +20,17 @@ const (
 )
 
 type Balancer struct {
-	manager    *channel.Manager
+	channels   channel.Provider
 	strategy   Strategy
 	mu         sync.RWMutex
 	logger     *zap.Logger
 }
 
-func NewBalancer(manager *channel.Manager, strategy Strategy, logger *zap.Logger) *Balancer {
+// NewBalancer takes a channel.Provider — *channel.Set (desktop: main +
+// extra-port + TLS transports) or a bare *channel.Manager (mobile).
+func NewBalancer(channels channel.Provider, strategy Strategy, logger *zap.Logger) *Balancer {
 	return &Balancer{
-		manager:  manager,
+		channels: channels,
 		strategy: strategy,
 		logger:   logger,
 	}
@@ -45,7 +47,7 @@ func (b *Balancer) Read(p []byte) (int, error) {
 		b.logger.Warn("read channel error",
 			zap.Uint16("id", ch.ID),
 			zap.Error(err))
-		b.manager.RemoveChannel(ch.ID)
+		b.channels.Drop(ch)
 		return b.Read(p)
 	}
 
@@ -63,7 +65,7 @@ func (b *Balancer) Write(p []byte) (int, error) {
 		b.logger.Warn("write channel error",
 			zap.Uint16("id", ch.ID),
 			zap.Error(err))
-		b.manager.RemoveChannel(ch.ID)
+		b.channels.Drop(ch)
 		return b.Write(p)
 	}
 
@@ -73,30 +75,30 @@ func (b *Balancer) Write(p []byte) (int, error) {
 func (b *Balancer) selectReadChannel() *channel.Channel {
 	switch b.strategy {
 	case StrategyRoundRobin:
-		return b.manager.GetNextReadChannel()
+		return b.channels.GetNextReadChannel()
 	case StrategyWeightedRoundRobin:
-		return b.weightedSelect(b.manager.GetNextReadChannel)
+		return b.weightedSelect(b.channels.GetNextReadChannel)
 	case StrategyLeastConnections:
-		return b.leastConnectionsSelect(b.manager.GetNextReadChannel)
+		return b.leastConnectionsSelect(b.channels.GetNextReadChannel)
 	case StrategyIPHash:
-		return b.manager.GetNextReadChannel()
+		return b.channels.GetNextReadChannel()
 	default:
-		return b.manager.GetNextReadChannel()
+		return b.channels.GetNextReadChannel()
 	}
 }
 
 func (b *Balancer) selectWriteChannel() *channel.Channel {
 	switch b.strategy {
 	case StrategyRoundRobin:
-		return b.manager.GetNextWriteChannel()
+		return b.channels.GetNextWriteChannel()
 	case StrategyWeightedRoundRobin:
-		return b.weightedSelect(b.manager.GetNextWriteChannel)
+		return b.weightedSelect(b.channels.GetNextWriteChannel)
 	case StrategyLeastConnections:
-		return b.leastConnectionsSelect(b.manager.GetNextWriteChannel)
+		return b.leastConnectionsSelect(b.channels.GetNextWriteChannel)
 	case StrategyIPHash:
-		return b.manager.GetNextWriteChannel()
+		return b.channels.GetNextWriteChannel()
 	default:
-		return b.manager.GetNextWriteChannel()
+		return b.channels.GetNextWriteChannel()
 	}
 }
 
@@ -163,7 +165,7 @@ func (b *Balancer) leastConnectionsSelect(getter func() *channel.Channel) *chann
 }
 
 func (b *Balancer) GetStats() map[uint16]channel.Stats {
-	return b.manager.GetStats()
+	return b.channels.GetStats()
 }
 
 type HealthMonitor struct {

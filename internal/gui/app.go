@@ -13,25 +13,26 @@ import (
 )
 
 type App struct {
-	fyneApp       fyne.App
-	mainWin       fyne.Window
-	tray          *Tray
-	updater       *Updater
-	client        *client.Client
-	config        *config.Config
-	logger        *zap.Logger
-	statusCh      chan StatusUpdate
-	routingState  *RoutingState
-	monUI         *monitorUI
-	logManager    *LogManager
-	throttle      *ThrottleDetector
-	contentTabs   *fyne.Container
-	mainStatus    *canvas.Text
-	errStatus     *canvas.Text
-	monTotalIn    *canvas.Text
-	monTotalOut   *canvas.Text
-	monChannels   *canvas.Text
-	monStopCh     chan struct{}
+	fyneApp      fyne.App
+	mainWin      fyne.Window
+	tray         *Tray
+	updater      *Updater
+	client       *client.Client
+	config       *config.Config
+	logger       *zap.Logger
+	statusCh     chan StatusUpdate
+	configPath   string
+	routingState *RoutingState
+	monUI        *monitorUI
+	logManager   *LogManager
+	throttle     *ThrottleDetector
+	contentTabs  *fyne.Container
+	mainStatus   *canvas.Text
+	errStatus    *canvas.Text
+	monTotalIn   *canvas.Text
+	monTotalOut  *canvas.Text
+	monChannels  *canvas.Text
+	monStopCh    chan struct{}
 }
 
 type StatusUpdate struct {
@@ -40,18 +41,19 @@ type StatusUpdate struct {
 	Error     string
 }
 
-func New(cfg *config.Config, logger *zap.Logger) *App {
+func New(cfg *config.Config, logger *zap.Logger, configPath string) *App {
 	fyneApp := app.NewWithID("com.sshvpn.client")
 	fyneApp.Settings().SetTheme(&NeonTheme{})
 	mainWin := fyneApp.NewWindow("SSH VPN Client")
 	mainWin.Resize(fyne.NewSize(900, 600))
 
 	a := &App{
-		fyneApp:  fyneApp,
-		mainWin:  mainWin,
-		config:   cfg,
-		logger:   logger,
-		statusCh: make(chan StatusUpdate, 10),
+		fyneApp:    fyneApp,
+		mainWin:    mainWin,
+		config:     cfg,
+		logger:     logger,
+		configPath: configPath,
+		statusCh:   make(chan StatusUpdate, 10),
 		routingState: &RoutingState{
 			Mode:         RoutingModeFull,
 			SelectedApps: make(map[string]bool),
@@ -107,6 +109,8 @@ func (a *App) StartClient() {
 		a.statusCh <- StatusUpdate{Error: err.Error()}
 		return
 	}
+
+	c.SetConfigPath(a.configPath)
 
 	a.LogInfo("CONNECT", "Client", "Connecting to server...")
 	if err := c.Connect(); err != nil {

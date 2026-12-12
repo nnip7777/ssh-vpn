@@ -101,6 +101,11 @@ func main() {
 	server.Start()
 	go server.BroadcastToClients()
 
+	// F: SSH-over-TLS listener — enabled now if configured, and hot-applied
+	// when server.yaml changes (tls_port added/removed) without a restart.
+	applyTLS(server, cfg, logger)
+	go watchConfigTLS(*configPath, server, logger)
+
 	go func() {
 		if err := server.Accept(); err != nil {
 			logger.Error("server accept error", zap.Error(err))
@@ -124,6 +129,51 @@ func main() {
 	}
 
 	logger.Info("server stopped")
+}
+
+// applyTLS starts/stops the SSH-over-TLS listener to match cfg.
+func applyTLS(server *ssh.Server, cfg *config.Config, logger *zap.Logger) {
+	if cfg.Server.TLSPort > 0 {
+		tlsCfg, err := ssh.ServerTLSConfig(cfg.Server.TLSCert, cfg.Server.TLSKey)
+		if err != nil {
+			logger.Error("TLS config failed", zap.Error(err))
+			return
+		}
+		addr := fmt.Sprintf("%s:%d", cfg.Server.ListenAddr, cfg.Server.TLSPort)
+		if err := server.EnableTLS(addr, tlsCfg); err != nil {
+			logger.Error("TLS enable failed", zap.Error(err))
+		}
+		return
+	}
+	server.DisableTLS()
+}
+
+// watchConfigTLS re-applies the TLS listener when server.yaml changes on disk
+// (mtime) — adding/removing tls_port takes effect without restarting.
+func watchConfigTLS(configPath string, server *ssh.Server, logger *zap.Logger) {
+	var lastMod time.Time
+	if st, err := os.Stat(configPath); err == nil {
+		lastMod = st.ModTime()
+	}
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		st, err := os.Stat(configPath)
+		if err != nil {
+			continue
+		}
+		if !st.ModTime().After(lastMod) {
+			continue
+		}
+		lastMod = st.ModTime()
+		cfg, err := config.Load(configPath)
+		if err != nil {
+			logger.Warn("config reload failed", zap.Error(err))
+			continue
+		}
+		logger.Info("server.yaml changed — re-applying TLS listener")
+		applyTLS(server, cfg, logger)
+	}
 }
 
 func statsReporter(server *ssh.Server, mgr *channel.Manager, logger *zap.Logger, interval time.Duration) {

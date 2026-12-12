@@ -190,22 +190,32 @@ type ChannelNegotiator struct {
 	logger    *zap.Logger
 	minWrite  int
 
-	fightMode       bool
-	recentDeaths    int
-	deathMu         sync.Mutex
+	fightMode        bool
+	recentDeaths     int
+	deathMu          sync.Mutex
 	deathWindowStart time.Time
-	refreshInterval time.Duration
+	refreshInterval  time.Duration
+	refreshJitter    float64
 }
 
 func NewChannelNegotiator(handshake *Handshake, manager *channel.Manager, minWrite int, logger *zap.Logger) *ChannelNegotiator {
 	return &ChannelNegotiator{
-		handshake:       handshake,
-		manager:         manager,
-		logger:          logger,
-		minWrite:        minWrite,
-		refreshInterval: 30 * time.Second,
+		handshake:        handshake,
+		manager:          manager,
+		logger:           logger,
+		minWrite:         minWrite,
+		refreshInterval:  30 * time.Second,
 		deathWindowStart: time.Now(),
 	}
+}
+
+// SetRefreshJitter sets the ±fraction applied to the ProactiveRefresh
+// interval (D: breaks the fixed 5s/30s channel-refresh rhythm). Call before
+// starting ProactiveRefresh.
+func (cn *ChannelNegotiator) SetRefreshJitter(jitter float64) {
+	cn.deathMu.Lock()
+	cn.refreshJitter = jitter
+	cn.deathMu.Unlock()
 }
 
 func (cn *ChannelNegotiator) NegotiateChannels() error {
@@ -385,28 +395,23 @@ func (cn *ChannelNegotiator) maybeAdjustMode() {
 }
 
 func (cn *ChannelNegotiator) ProactiveRefresh(stopCh <-chan struct{}) {
-	currentInterval := cn.refreshInterval
-	ticker := time.NewTicker(currentInterval)
-	defer ticker.Stop()
-
 	for {
+		cn.deathMu.Lock()
+		interval := cn.refreshInterval
+		jitter := cn.refreshJitter
+		cn.deathMu.Unlock()
+
+		// D: random sleep per cycle (interval ± jitter) instead of a fixed
+		// ticker — the refresh rhythm is no longer a metronome.
+		sleep := jitterDuration(interval, jitter)
 		select {
 		case <-stopCh:
 			return
-		case <-ticker.C:
-			cn.maybeAdjustMode()
-
-			cn.deathMu.Lock()
-			newInterval := cn.refreshInterval
-			cn.deathMu.Unlock()
-
-			if newInterval != currentInterval {
-				currentInterval = newInterval
-				ticker.Reset(currentInterval)
-			}
-
-			cn.refreshOldestChannel()
+		case <-time.After(sleep):
 		}
+
+		cn.maybeAdjustMode()
+		cn.refreshOldestChannel()
 	}
 }
 

@@ -1,6 +1,7 @@
 package client
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math/rand"
 	"net"
@@ -56,13 +57,21 @@ type Client struct {
 
 	// extraMu guards extraConns only (appended from Connect/reconnect, read
 	// from Stop) — kept separate so extra-port dials don't hold c.mu.
-	extraMu     sync.Mutex
+	extraMu    sync.Mutex
 	extraConns []*extraConn
 
 	// Planned-rotation bookkeeping (guarded by mu): one main loop and one
 	// loop per extra port per client generation — reset on Stop.
 	rotMainStarted bool
 	rotExtras      map[int]bool
+
+	// chanSet aggregates main + extra-port (+ TLS) channel managers so ALL
+	// transports carry tunnel traffic (Provider for balancer/tunnel).
+	chanSet *channel.Set
+
+	// configPath (when set) lets the client persist TOFU/TLS-adoption
+	// decisions back to client.yaml.
+	configPath string
 }
 
 func New(cfg *config.Config, logger *zap.Logger) (*Client, error) {
@@ -108,9 +117,10 @@ func New(cfg *config.Config, logger *zap.Logger) (*Client, error) {
 		return nil, fmt.Errorf("failed to create TUN interface: %w", err)
 	}
 
-	bal := balancer.NewBalancer(channelMgr, balancer.StrategyWeightedRoundRobin, logger)
+	chanSet := channel.NewSet(channelMgr)
+	bal := balancer.NewBalancer(chanSet, balancer.StrategyWeightedRoundRobin, logger)
 
-	tunnel := tun.NewTunnel(tunIface, channelMgr, comp, cfg.Client.MTU, logger)
+	tunnel := tun.NewTunnel(tunIface, chanSet, comp, cfg.Client.MTU, logger)
 
 	routeSubnet := fmt.Sprintf("%s/24", cfg.Client.TUNAddr)
 	routeManager := tun.NewRouteManager(
@@ -130,6 +140,7 @@ func New(cfg *config.Config, logger *zap.Logger) (*Client, error) {
 		compressor:   comp,
 		routeManager: routeManager,
 		logger:       logger,
+		chanSet:      chanSet,
 		stopCh:       make(chan struct{}),
 		tunCfg: tun.Config{
 			Name:    cfg.Client.TUNName,
@@ -142,8 +153,96 @@ func New(cfg *config.Config, logger *zap.Logger) (*Client, error) {
 	}, nil
 }
 
+// SetConfigPath records where client.yaml lives so TLS TOFU fingerprints and
+// adopted tls_port can be persisted (empty = in-memory only).
+func (c *Client) SetConfigPath(path string) {
+	c.mu.Lock()
+	c.configPath = path
+	c.mu.Unlock()
+}
+
+func (c *Client) persistConfig() {
+	c.mu.Lock()
+	path := c.configPath
+	c.mu.Unlock()
+	if path == "" {
+		return
+	}
+	if err := config.Save(path, c.config); err != nil {
+		c.logger.Warn("failed to persist config", zap.Error(err))
+	}
+}
+
+// rebuildSSHConfig refreshes credentials/endpoints from the live config —
+// Settings edits (password, server, …) must apply on the next connect or
+// ReconnectNow without restarting the process.
+func (c *Client) rebuildSSHConfig() {
+	c.sshConfig = &sshtransport.ClientConfig{
+		ServerAddr:     fmt.Sprintf("%s:%d", c.config.Client.ServerAddr, c.config.Client.ServerPort),
+		Username:       c.config.Client.Username,
+		Password:       c.config.Client.Password,
+		PrivateKeyPath: c.config.Client.PrivateKeyPath,
+	}
+}
+
+// ReconnectNow tears down and rebuilds all transports with the CURRENT
+// config — used by the Settings page to apply changes without an app restart.
+func (c *Client) ReconnectNow() {
+	if !c.IsRunning() {
+		return
+	}
+	c.reconnect()
+}
+
+// prepareTLS configures the transport for SSH-over-TLS before dialing (F).
+func (c *Client) prepareTLS(transport *sshtransport.Transport) {
+	if tp := c.config.Client.TLSPort; tp > 0 {
+		transport.SetTLS(tp, c.config.Client.TLSFingerprint,
+			c.config.Client.TLSMimicry, c.config.Client.TLSSNI)
+	}
+}
+
+// negotiateTLS runs after the SSH transport is up: pins a TOFU certificate
+// fingerprint and exchanges the TLS port with the server (query-tls-port) —
+// the client adopts the server's tls_port when it has none configured.
+func (c *Client) negotiateTLS(transport *sshtransport.Transport) {
+	if tp := c.config.Client.TLSPort; tp > 0 && c.config.Client.TLSFingerprint == "" {
+		if fp := transport.TLSFingerprint(); fp != "" {
+			c.config.Client.TLSFingerprint = fp
+			c.logger.Info("pinned TLS fingerprint to config", zap.String("fingerprint", fp))
+			c.persistConfig()
+		}
+	}
+	conn := transport.GetConnection()
+	if conn == nil {
+		return
+	}
+	ok, resp, err := conn.SendRequest("query-tls-port", true, nil)
+	if err != nil || !ok || len(resp) < 2 {
+		return // old server / TLS disabled there
+	}
+	offered := int(binary.BigEndian.Uint16(resp))
+	if offered <= 0 {
+		return
+	}
+	switch {
+	case c.config.Client.TLSPort == 0:
+		c.config.Client.TLSPort = offered
+		c.logger.Info("server offers SSH-over-TLS — adopting tls_port",
+			zap.Int("port", offered))
+		c.persistConfig()
+	case c.config.Client.TLSPort != offered:
+		c.logger.Warn("server TLS port differs from configured tls_port",
+			zap.Int("configured", c.config.Client.TLSPort), zap.Int("offered", offered))
+	default:
+		c.logger.Info("SSH-over-TLS agreed with server", zap.Int("port", offered))
+	}
+}
+
 func (c *Client) Connect() error {
 	c.mu.Lock()
+
+	c.rebuildSSHConfig()
 
 	c.logger.Info("connecting to server",
 		zap.String("addr", fmt.Sprintf("%s:%d", c.config.Client.ServerAddr, c.config.Client.ServerPort)))
@@ -159,6 +258,7 @@ func (c *Client) Connect() error {
 		sshCfg,
 		c.logger,
 	)
+	c.prepareTLS(transport)
 
 	if err := transport.Connect(); err != nil {
 		c.mu.Unlock()
@@ -180,6 +280,7 @@ func (c *Client) Connect() error {
 	c.handshake = handshake
 
 	negotiator := sshtransport.NewChannelNegotiator(handshake, c.channelMgr, c.config.Channels.MinWrite, c.logger)
+	negotiator.SetRefreshJitter(c.config.Client.RefreshJitter)
 	if err := negotiator.NegotiateChannels(); err != nil {
 		transport.Close()
 		c.mu.Unlock()
@@ -195,11 +296,15 @@ func (c *Client) Connect() error {
 	go negotiator.MonitorChannels(c.config.Channels.HealthCheck)
 	go negotiator.ProactiveRefresh(c.refreshStop)
 
+	transport.SetKeepaliveJitter(c.config.Client.KeepaliveJitter)
 	transport.StartKeepalive(15 * time.Second)
 
 	// Release mu before extra-port dials — connectExtraPort takes mu for its
-	// own stop-check (deadlock under the old defer-unlock).
+	// own stop-check (deadlock under the old defer-unlock). negotiateTLS runs
+	// unlocked too: it may persistConfig() which takes mu.
 	c.mu.Unlock()
+
+	c.negotiateTLS(transport)
 
 	// Planned rotation for the main transport (once per client generation).
 	if mins := c.config.Client.RotateMinutes; mins > 0 {
@@ -261,6 +366,7 @@ func (c *Client) dialExtra(port int) (*extraConn, error) {
 	)
 
 	negotiator := sshtransport.NewChannelNegotiator(handshake, extraMgr, c.config.Channels.MinWrite, c.logger)
+	negotiator.SetRefreshJitter(c.config.Client.RefreshJitter)
 	if err := negotiator.NegotiateChannels(); err != nil {
 		transport.Close()
 		c.logger.Warn("channel negotiation failed on extra port", zap.Error(err))
@@ -271,6 +377,7 @@ func (c *Client) dialExtra(port int) (*extraConn, error) {
 	go negotiator.MonitorChannels(c.config.Channels.HealthCheck)
 	go negotiator.ProactiveRefresh(refreshStop)
 
+	transport.SetKeepaliveJitter(c.config.Client.KeepaliveJitter)
 	transport.StartKeepalive(15 * time.Second)
 
 	return &extraConn{
@@ -300,6 +407,7 @@ func (c *Client) connectExtraPort(port int) {
 	c.extraMu.Lock()
 	c.extraConns = append(c.extraConns, ec)
 	c.extraMu.Unlock()
+	c.chanSet.Add(ec.channelMgr)
 	c.logger.Info("connected to extra port", zap.Int("port", port))
 
 	// Planned rotation for this port (once per client generation).
@@ -318,6 +426,20 @@ func (c *Client) connectExtraPort(port int) {
 	}
 }
 
+// pickRotationPort returns a random port from [server_port]+extra_ports for
+// the next planned rotation (0 = keep the configured main port).
+func (c *Client) pickRotationPort() int {
+	if !c.config.Client.RotateRandomPort {
+		return 0
+	}
+	ports := append([]int{c.config.Client.ServerPort}, c.config.Client.ExtraPorts...)
+	ports = ports[:len(ports):len(ports)]
+	if len(ports) <= 1 {
+		return 0
+	}
+	return ports[rand.Intn(len(ports))]
+}
+
 // randJittered returns base scaled by a random factor in [1-jitter, 1+jitter].
 func randJittered(base time.Duration, jitter float64) time.Duration {
 	if jitter <= 0 {
@@ -326,7 +448,7 @@ func randJittered(base time.Duration, jitter float64) time.Duration {
 	if jitter > 0.9 {
 		jitter = 0.9
 	}
-	return time.Duration(float64(base) * (1 + (rand.Float64()*2 - 1) * jitter))
+	return time.Duration(float64(base) * (1 + (rand.Float64()*2-1)*jitter))
 }
 
 // rotateLoopMain restarts the MAIN transport on a randomized schedule so
@@ -350,9 +472,10 @@ func (c *Client) rotateLoopMain(base time.Duration, jitter float64) {
 		if !alive {
 			return
 		}
+		port := c.pickRotationPort()
 		c.logger.Info("planned main connection rotation",
-			zap.Duration("nextIn", d))
-		c.reconnectEx(false, false)
+			zap.Duration("nextIn", d), zap.Int("port", port))
+		c.reconnectEx(false, false, port)
 	}
 }
 
@@ -406,6 +529,10 @@ func (c *Client) rotateLoopExtra(port int, base time.Duration, jitter float64) {
 		}
 		c.extraConns = append(c.extraConns, newEC)
 		c.extraMu.Unlock()
+		c.chanSet.Add(newEC.channelMgr)
+		if old != nil {
+			c.chanSet.Remove(old.channelMgr)
+		}
 		c.mu.Unlock()
 		c.reconnectMu.Unlock()
 		if old != nil {
@@ -447,7 +574,7 @@ func (c *Client) Start() error {
 		c.tunIface = tunIface
 		c.routeManager = tun.NewRouteManager(
 			tunIface.Name(), c.routeSubnet, c.config.Client.ServerAddr, c.logger)
-		c.tunnel = tun.NewTunnel(tunIface, c.channelMgr, c.compressor, c.config.Client.MTU, c.logger)
+		c.tunnel = tun.NewTunnel(tunIface, c.chanSet, c.compressor, c.config.Client.MTU, c.logger)
 		c.tunClosed = false
 		c.logger.Info("TUN interface recreated", zap.String("name", tunIface.Name()))
 	}
@@ -518,8 +645,9 @@ func (c *Client) checkConnection() {
 }
 
 func (c *Client) reconnect() {
-	// Failure path: rebuild everything (main + extra ports) and refresh routes.
-	c.reconnectEx(true, true)
+	// Failure path: rebuild everything (main + extra ports), refresh routes,
+	// dial the configured main port (deterministic — recovery, not rotation).
+	c.reconnectEx(true, true, 0)
 }
 
 // reconnectEx rebuilds the main transport. closeExtras also rebuilds the
@@ -527,7 +655,7 @@ func (c *Client) reconnect() {
 // extras stay on their own staggered schedules. refreshRoutes re-runs
 // SaveAndSetup (gateway may have changed) — rotation skips it: routes do not
 // depend on the SSH transport.
-func (c *Client) reconnectEx(closeExtras, refreshRoutes bool) {
+func (c *Client) reconnectEx(closeExtras, refreshRoutes bool, dialPort int) {
 	// Serialize reconnects/rotations without holding c.mu — Quit/Stop/
 	// IsConnected must stay responsive while dials/sleeps run (was a
 	// permanent self-deadlock: mu held across attempts and Stop() re-locking).
@@ -547,6 +675,7 @@ func (c *Client) reconnectEx(closeExtras, refreshRoutes bool) {
 		return
 	}
 	stopCh := c.stopCh
+	c.rebuildSSHConfig() // Settings edits apply on every reconnect
 	if c.tunnel != nil {
 		c.tunnel.Stop()
 	}
@@ -558,6 +687,12 @@ func (c *Client) reconnectEx(closeExtras, refreshRoutes bool) {
 	}
 	c.channelMgr.CloseAll()
 	c.mu.Unlock()
+
+	// C: planned rotation may target a random port from the pool.
+	targetPort := dialPort
+	if targetPort == 0 {
+		targetPort = c.config.Client.ServerPort
+	}
 
 	sleepOrStop := func(d time.Duration) bool {
 		t := time.NewTimer(d)
@@ -596,18 +731,20 @@ func (c *Client) reconnectEx(closeExtras, refreshRoutes bool) {
 		}
 
 		transport := sshtransport.NewTransport(
-			fmt.Sprintf("%s:%d", c.config.Client.ServerAddr, c.config.Client.ServerPort),
+			fmt.Sprintf("%s:%d", c.config.Client.ServerAddr, targetPort),
 			sshCfg,
 			c.logger,
 		)
+		c.prepareTLS(transport)
 
 		if err := transport.Connect(); err != nil {
-			c.logger.Warn("reconnect failed", zap.Error(err))
+			c.logger.Warn("reconnect failed", zap.Int("port", targetPort), zap.Error(err))
 			if i >= 3 && !sleepOrStop(time.Duration(i-2)*time.Second) {
 				return
 			}
 			continue
 		}
+		c.negotiateTLS(transport)
 
 		handshake := sshtransport.NewClientHandshake(transport.GetConnection(), c.logger)
 		handshake.SetChannelRatios(c.config.Channels.ReadRatio, c.config.Channels.WriteRatio)
@@ -623,6 +760,7 @@ func (c *Client) reconnectEx(closeExtras, refreshRoutes bool) {
 		}
 
 		negotiator := sshtransport.NewChannelNegotiator(handshake, c.channelMgr, c.config.Channels.MinWrite, c.logger)
+		negotiator.SetRefreshJitter(c.config.Client.RefreshJitter)
 		if err := negotiator.NegotiateChannels(); err != nil {
 			transport.Close()
 			c.logger.Warn("channel negotiation failed during reconnect", zap.Error(err))
@@ -647,7 +785,7 @@ func (c *Client) reconnectEx(closeExtras, refreshRoutes bool) {
 		c.negotiator = negotiator
 		c.transport = transport
 		c.handshake = handshake
-		c.tunnel = tun.NewTunnel(c.tunIface, c.channelMgr, c.compressor, c.config.Client.MTU, c.logger)
+		c.tunnel = tun.NewTunnel(c.tunIface, c.chanSet, c.compressor, c.config.Client.MTU, c.logger)
 		if err := c.tunnel.Start(); err != nil {
 			c.mu.Unlock()
 			transport.Close()
@@ -661,6 +799,7 @@ func (c *Client) reconnectEx(closeExtras, refreshRoutes bool) {
 
 		go negotiator.MonitorChannels(c.config.Channels.HealthCheck)
 		go negotiator.ProactiveRefresh(refreshStop)
+		transport.SetKeepaliveJitter(c.config.Client.KeepaliveJitter)
 		transport.StartKeepalive(15 * time.Second)
 
 		if closeExtras {
@@ -692,6 +831,7 @@ func (c *Client) closeExtraConnsLocked() {
 	c.extraConns = nil
 	c.extraMu.Unlock()
 	for _, ec := range extras {
+		c.chanSet.Remove(ec.channelMgr)
 		close(ec.refreshStop)
 		ec.transport.Close()
 	}

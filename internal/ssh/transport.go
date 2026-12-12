@@ -1,15 +1,24 @@
 package ssh
 
 import (
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"net"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/nnip7777/ssh-vpn/internal/channel"
 	"github.com/nnip7777/ssh-vpn/internal/tun"
+	utls "github.com/refraction-networking/utls"
 	"go.uber.org/zap"
 	"golang.org/x/crypto/ssh"
 )
@@ -33,12 +42,20 @@ func serverPutBuf(b *[]byte) {
 }
 
 type Transport struct {
-	config        *ssh.ClientConfig
-	serverAddr    string
-	conn          *ssh.Client
-	mu            sync.RWMutex
-	logger        *zap.Logger
-	keepaliveStop chan struct{}
+	config          *ssh.ClientConfig
+	serverAddr      string
+	conn            *ssh.Client
+	mu              sync.RWMutex
+	logger          *zap.Logger
+	keepaliveStop   chan struct{}
+	keepaliveJitter float64
+	// F: SSH-over-TLS. tlsPort>0 dials host:tlsPort and wraps the TCP in
+	// TLS (F2 mimicry: utls Chrome ClientHello + whitelisted SNI).
+	tlsPort        int
+	tlsFingerprint string // pinned sha256 hex; "" = TOFU on first connect
+	tlsMimicry     bool
+	tlsSNI         string
+	tlsComputed    string // fingerprint observed during Connect (for TOFU persist)
 }
 
 func NewTransport(serverAddr string, config *ssh.ClientConfig, logger *zap.Logger) *Transport {
@@ -49,14 +66,42 @@ func NewTransport(serverAddr string, config *ssh.ClientConfig, logger *zap.Logge
 	}
 }
 
+// SetTLS enables SSH-over-TLS for this transport (F). Call before Connect.
+func (t *Transport) SetTLS(port int, fingerprint string, mimicry bool, sni string) {
+	t.mu.Lock()
+	t.tlsPort = port
+	t.tlsFingerprint = fingerprint
+	t.tlsMimicry = mimicry
+	t.tlsSNI = sni
+	t.mu.Unlock()
+}
+
+// TLSFingerprint returns the sha256-hex fingerprint of the server certificate
+// observed during Connect (set when TOFU-pinning an unknown cert).
+func (t *Transport) TLSFingerprint() string {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.tlsComputed
+}
+
 func (t *Transport) Connect() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	// F: TLS mode dials the TLS port on the same host instead of the SSH port.
+	dialAddr := t.serverAddr
+	if t.tlsPort > 0 {
+		host, _, err := net.SplitHostPort(t.serverAddr)
+		if err != nil {
+			return fmt.Errorf("bad server address %q: %w", t.serverAddr, err)
+		}
+		dialAddr = net.JoinHostPort(host, strconv.Itoa(t.tlsPort))
+	}
+
 	// A2: without a timeout a blackholed route (stale host-route after a
 	// gateway change) blocked each reconnect attempt for the OS connect
 	// timeout (~2 min on Darwin) while the client lock was held.
-	tcpConn, err := net.DialTimeout("tcp", t.serverAddr, 10*time.Second)
+	tcpConn, err := net.DialTimeout("tcp", dialAddr, 10*time.Second)
 	if err != nil {
 		return fmt.Errorf("failed to dial TCP: %w", err)
 	}
@@ -67,15 +112,96 @@ func (t *Transport) Connect() error {
 		tc.SetKeepAlivePeriod(30 * time.Second)
 	}
 
-	sshConn, chans, reqs, err := ssh.NewClientConn(tcpConn, t.serverAddr, t.config)
+	sshTarget := t.serverAddr
+	var upper net.Conn = tcpConn
+	if t.tlsPort > 0 {
+		wrapped, err := t.wrapTLS(tcpConn)
+		if err != nil {
+			tcpConn.Close()
+			return fmt.Errorf("TLS setup failed: %w", err)
+		}
+		upper = wrapped
+		sshTarget = dialAddr // log/ssh handshake against the TLS endpoint
+	}
+
+	sshConn, chans, reqs, err := ssh.NewClientConn(upper, sshTarget, t.config)
 	if err != nil {
-		tcpConn.Close()
+		upper.Close()
 		return fmt.Errorf("failed to establish SSH connection: %w", err)
 	}
 
 	t.conn = ssh.NewClient(sshConn, chans, reqs)
-	t.logger.Info("connected to SSH server", zap.String("addr", t.serverAddr))
+	t.logger.Info("connected to SSH server",
+		zap.String("addr", t.serverAddr),
+		zap.Int("tlsPort", t.tlsPort),
+		zap.Bool("mimicry", t.tlsMimicry))
 	return nil
+}
+
+// wrapTLS wraps the TCP connection in TLS and enforces the pinned
+// certificate fingerprint (TOFU when none is pinned yet).
+// F1: standard Go ClientHello. F2: utls HelloChrome (browser fingerprint)
+// with ServerName = the whitelisted SNI domain.
+func (t *Transport) wrapTLS(conn net.Conn) (net.Conn, error) {
+	host, _, err := net.SplitHostPort(t.serverAddr)
+	if err != nil {
+		return nil, err
+	}
+	sni := host
+	if t.tlsMimicry && t.tlsSNI != "" {
+		sni = t.tlsSNI
+	}
+
+	var leafRaw []byte
+	var upper net.Conn
+	if t.tlsMimicry {
+		u := utls.UClient(conn, &utls.Config{
+			ServerName:         sni,
+			InsecureSkipVerify: true, // verified via pinned fingerprint below
+			NextProtos:         []string{"h2", "http/1.1"},
+		}, utls.HelloChrome_Auto)
+		u.SetDeadline(time.Now().Add(10 * time.Second))
+		if err := u.Handshake(); err != nil {
+			return nil, fmt.Errorf("utls handshake: %w", err)
+		}
+		u.SetDeadline(time.Time{})
+		certs := u.ConnectionState().PeerCertificates
+		if len(certs) == 0 {
+			return nil, fmt.Errorf("TLS server sent no certificate")
+		}
+		leafRaw = certs[0].Raw
+		upper = u
+	} else {
+		c := tls.Client(conn, &tls.Config{
+			ServerName:         sni,
+			InsecureSkipVerify: true, // verified via pinned fingerprint below
+		})
+		c.SetDeadline(time.Now().Add(10 * time.Second))
+		if err := c.Handshake(); err != nil {
+			return nil, fmt.Errorf("tls handshake: %w", err)
+		}
+		c.SetDeadline(time.Time{})
+		certs := c.ConnectionState().PeerCertificates
+		if len(certs) == 0 {
+			return nil, fmt.Errorf("TLS server sent no certificate")
+		}
+		leafRaw = certs[0].Raw
+		upper = c
+	}
+
+	sum := sha256.Sum256(leafRaw)
+	fp := hex.EncodeToString(sum[:])
+	if t.tlsFingerprint != "" {
+		if !strings.EqualFold(t.tlsFingerprint, fp) {
+			return nil, fmt.Errorf("TLS certificate fingerprint mismatch: got %s want %s", fp, t.tlsFingerprint)
+		}
+		t.tlsComputed = t.tlsFingerprint
+	} else {
+		t.tlsComputed = fp
+		t.logger.Warn("TOFU: pinned TLS server certificate fingerprint",
+			zap.String("fingerprint", fp), zap.String("sni", sni))
+	}
+	return upper, nil
 }
 
 func (t *Transport) OpenChannel(channelType string) (ssh.Channel, <-chan *ssh.Request, error) {
@@ -119,51 +245,74 @@ func (t *Transport) IsConnected() bool {
 	return t.conn != nil
 }
 
+// SetKeepaliveJitter sets the ±fraction applied to the keepalive interval
+// (B: breaks the 15s metronome DPI can lock onto). Call before StartKeepalive.
+func (t *Transport) SetKeepaliveJitter(jitter float64) {
+	t.mu.Lock()
+	t.keepaliveJitter = jitter
+	t.mu.Unlock()
+}
+
+func jitterDuration(base time.Duration, jitter float64) time.Duration {
+	if jitter <= 0 {
+		return base
+	}
+	if jitter > 0.9 {
+		jitter = 0.9
+	}
+	return time.Duration(float64(base) * (1 + (rand.Float64()*2-1)*jitter))
+}
+
 func (t *Transport) StartKeepalive(interval time.Duration) {
 	t.StopKeepalive()
 	t.keepaliveStop = make(chan struct{})
 
 	go func() {
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
 		for {
+			// B: random interval each cycle (15s ± jitter) + random payload
+			// size — kills the metronome timing/size signature.
+			t.mu.RLock()
+			jitter := t.keepaliveJitter
+			t.mu.RUnlock()
+			sleep := jitterDuration(interval, jitter)
 			select {
 			case <-t.keepaliveStop:
 				return
-			case <-ticker.C:
-				t.mu.RLock()
-				conn := t.conn
-				t.mu.RUnlock()
-				if conn == nil {
-					return
-				}
-				// C9: SendRequest waits for the reply with no timeout of its
-				// own — on a blackholed connection it blocked forever and the
-				// conn was never marked dead. Bound the wait to 5s.
-				type kres struct {
-					ok  bool
-					err error
-				}
-				resCh := make(chan kres, 1)
-				go func() {
-					ok, _, err := conn.SendRequest("keepalive@openssh.com", true, nil)
-					resCh <- kres{ok, err}
-				}()
-				select {
-				case res := <-resCh:
-					if res.err != nil || !res.ok {
-						t.logger.Warn("SSH keepalive failed, connection may be dead",
-							zap.Error(res.err), zap.Bool("reply", res.ok))
-						t.dropConn()
-						return
-					}
-				case <-time.After(5 * time.Second):
-					t.logger.Warn("SSH keepalive reply timeout, dropping connection")
+			case <-time.After(sleep):
+			}
+			t.mu.RLock()
+			conn := t.conn
+			t.mu.RUnlock()
+			if conn == nil {
+				return
+			}
+			// C9: SendRequest waits for the reply with no timeout of its
+			// own — on a blackholed connection it blocked forever and the
+			// conn was never marked dead. Bound the wait to 5s.
+			type kres struct {
+				ok  bool
+				err error
+			}
+			resCh := make(chan kres, 1)
+			payload := make([]byte, rand.Intn(64))
+			go func() {
+				ok, _, err := conn.SendRequest("keepalive@openssh.com", true, payload)
+				resCh <- kres{ok, err}
+			}()
+			select {
+			case res := <-resCh:
+				if res.err != nil || !res.ok {
+					t.logger.Warn("SSH keepalive failed, connection may be dead",
+						zap.Error(res.err), zap.Bool("reply", res.ok))
 					t.dropConn()
 					return
-				case <-t.keepaliveStop:
-					return
 				}
+			case <-time.After(5 * time.Second):
+				t.logger.Warn("SSH keepalive reply timeout, dropping connection")
+				t.dropConn()
+				return
+			case <-t.keepaliveStop:
+				return
 			}
 		}
 	}()
@@ -221,18 +370,23 @@ type Server struct {
 	stats          EventStats
 	statsMu        sync.Mutex
 	vpnUsers       map[string]bool
+	// F: optional SSH-over-TLS listener, enable/disable at runtime (hot
+	// reload of server.yaml — no server restart).
+	tlsMu   sync.Mutex
+	tlsLn   net.Listener
+	tlsPort int
 }
 
 type ClientSession struct {
-	conn       *ssh.ServerConn
-	channels   map[uint16]ssh.Channel
-	types      map[uint16]string
-	writeCh    chan []byte
-	stopCh     chan struct{}
-	readChs    []ssh.Channel
+	conn        *ssh.ServerConn
+	channels    map[uint16]ssh.Channel
+	types       map[uint16]string
+	writeCh     chan []byte
+	stopCh      chan struct{}
+	readChs     []ssh.Channel
 	channelsVer int
-	isVPN      bool
-	mu         sync.RWMutex
+	isVPN       bool
+	mu          sync.RWMutex
 }
 
 func NewServer(addr string, config *ssh.ServerConfig, manager *channel.Manager, tunIface *tun.Interface, vpnUsers []string, logger *zap.Logger) (*Server, error) {
@@ -269,6 +423,49 @@ func (s *Server) AddListener(addr string) error {
 	s.extraListeners = append(s.extraListeners, listener)
 	s.logger.Info("added extra listener", zap.String("addr", addr))
 	return nil
+}
+
+// EnableTLS starts (or replaces) the SSH-over-TLS listener on addr.
+func (s *Server) EnableTLS(addr string, tlsCfg *tls.Config) error {
+	ln, err := tls.Listen("tcp", addr, tlsCfg)
+	if err != nil {
+		return fmt.Errorf("tls listen %s: %w", addr, err)
+	}
+	_, portStr, _ := net.SplitHostPort(addr)
+	var port int
+	fmt.Sscanf(portStr, "%d", &port)
+
+	s.tlsMu.Lock()
+	old := s.tlsLn
+	s.tlsLn = ln
+	s.tlsPort = port
+	s.tlsMu.Unlock()
+	if old != nil {
+		old.Close()
+	}
+	go s.acceptLoop(ln)
+	s.logger.Info("TLS listener enabled", zap.String("addr", addr))
+	return nil
+}
+
+// DisableTLS stops the SSH-over-TLS listener if running.
+func (s *Server) DisableTLS() {
+	s.tlsMu.Lock()
+	ln := s.tlsLn
+	s.tlsLn = nil
+	s.tlsPort = 0
+	s.tlsMu.Unlock()
+	if ln != nil {
+		ln.Close()
+		s.logger.Info("TLS listener disabled")
+	}
+}
+
+// TLSPort returns the active TLS port (0 = disabled).
+func (s *Server) TLSPort() int {
+	s.tlsMu.Lock()
+	defer s.tlsMu.Unlock()
+	return s.tlsPort
 }
 
 func (s *Server) Start() {
@@ -476,6 +673,9 @@ func (s *Server) acceptLoop(listener net.Listener) {
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return // listener closed on purpose (shutdown / TLS disable)
+			}
 			s.mu.RLock()
 			closed := s.listener == nil
 			s.mu.RUnlock()
@@ -537,6 +737,18 @@ func (s *Server) handleConnection(netConn net.Conn) {
 			case "keepalive@openssh.com":
 				if req.WantReply {
 					req.Reply(true, nil)
+				}
+			case "query-tls-port":
+				// F negotiation: tell the client which TLS port we offer
+				// (empty reply = TLS disabled on this server).
+				if req.WantReply {
+					if port := s.TLSPort(); port > 0 {
+						buf := make([]byte, 2)
+						binary.BigEndian.PutUint16(buf, uint16(port))
+						req.Reply(true, buf)
+					} else {
+						req.Reply(false, nil)
+					}
 				}
 			default:
 				if req.WantReply {
@@ -653,6 +865,7 @@ func (s *Server) handleChannelData(client *ClientSession, channelID uint16, ch s
 
 func (s *Server) Close() error {
 	s.Stop()
+	s.DisableTLS()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()

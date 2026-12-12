@@ -257,6 +257,37 @@ func (m *Manager) RemoveChannel(id uint16) {
 	m.writeMu.Unlock()
 }
 
+// Drop removes and closes ch matched by POINTER — IDs are only unique
+// within one manager, so a Set of managers must not remove by ID.
+func (m *Manager) Drop(ch *Channel) {
+	if ch == nil {
+		return
+	}
+	atomic.AddUint64(&m.TotalClosed, 1)
+	switch ch.Type {
+	case ChannelRead:
+		m.readMu.Lock()
+		for i, x := range m.ReadChannels {
+			if x == ch {
+				m.ReadChannels = append(m.ReadChannels[:i], m.ReadChannels[i+1:]...)
+				ch.Close()
+				break
+			}
+		}
+		m.readMu.Unlock()
+	case ChannelWrite:
+		m.writeMu.Lock()
+		for i, x := range m.WriteChannels {
+			if x == ch {
+				m.WriteChannels = append(m.WriteChannels[:i], m.WriteChannels[i+1:]...)
+				ch.Close()
+				break
+			}
+		}
+		m.writeMu.Unlock()
+	}
+}
+
 func (m *Manager) GetNextReadChannel() *Channel {
 	m.readMu.RLock()
 	defer m.readMu.RUnlock()

@@ -4,7 +4,10 @@ import (
 	"fmt"
 	"image/color"
 	"net/url"
+	"strconv"
 	"time"
+
+	"github.com/nnip7777/ssh-vpn/internal/config"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
@@ -335,49 +338,140 @@ func (a *App) createHelpDashboard() fyne.CanvasObject {
 }
 
 func (a *App) createSettingsTab() fyne.CanvasObject {
+	cli := a.config.Client
+
 	serverEntry := widget.NewEntry()
-	serverEntry.SetText(a.config.Client.ServerAddr)
+	serverEntry.SetText(cli.ServerAddr)
 
 	portEntry := widget.NewEntry()
-	portEntry.SetText(fmt.Sprintf("%d", a.config.Client.ServerPort))
+	portEntry.SetText(fmt.Sprintf("%d", cli.ServerPort))
 
 	usernameEntry := widget.NewEntry()
-	usernameEntry.SetText(a.config.Client.Username)
+	usernameEntry.SetText(cli.Username)
 
 	passwordEntry := widget.NewPasswordEntry()
-	passwordEntry.SetText(a.config.Client.Password)
+	passwordEntry.SetText(cli.Password)
 
 	tunNameEntry := widget.NewEntry()
-	tunNameEntry.SetText(a.config.Client.TUNName)
+	tunNameEntry.SetText(cli.TUNName)
 
 	tunAddrEntry := widget.NewEntry()
-	tunAddrEntry.SetText(a.config.Client.TUNAddr)
+	tunAddrEntry.SetText(cli.TUNAddr)
 
 	autoConnectCheck := widget.NewCheck("Auto-connect on startup", nil)
-	autoConnectCheck.SetChecked(a.config.Client.AutoConnect)
+	autoConnectCheck.SetChecked(cli.AutoConnect)
 
-	// Single-instance lock path — resolved at startup from client.yaml
-	// lock_path (empty = per-user default; under sudo that is root's profile).
-	lockInfo := widget.NewLabel("Lock file (client.yaml lock_path): " +
-		singlerun.Resolve(a.config.Client.LockPath))
-	lockInfo.Wrapping = fyne.TextWrapBreak
+	// --- client.yaml settings (all editable here; file = fallback) ---
+	lockEntry := widget.NewEntry()
+	lockEntry.SetText(cli.LockPath)
+	lockEntry.PlaceHolder = "default: " + singlerun.Resolve("")
 
-	// Planned connection rotation (client.yaml rotate_minutes/rotate_jitter).
-	rotInfo := widget.NewLabel(fmt.Sprintf(
-		"Rotation (client.yaml rotate_minutes): %d min, jitter %.0f%%%s",
-		a.config.Client.RotateMinutes, a.config.Client.RotateJitter*100,
-		map[bool]string{true: "", false: " — OFF"}[a.config.Client.RotateMinutes > 0]))
-	rotInfo.Wrapping = fyne.TextWrapBreak
+	rotMinEntry := widget.NewEntry()
+	rotMinEntry.SetText(fmt.Sprintf("%d", cli.RotateMinutes))
+
+	rotJitterEntry := widget.NewEntry()
+	rotJitterEntry.SetText(fmt.Sprintf("%.2f", cli.RotateJitter))
+
+	rotRandCheck := widget.NewCheck("Random port on rotation", nil)
+	rotRandCheck.SetChecked(cli.RotateRandomPort)
+
+	kaJitterEntry := widget.NewEntry()
+	kaJitterEntry.SetText(fmt.Sprintf("%.2f", cli.KeepaliveJitter))
+
+	refreshJitterEntry := widget.NewEntry()
+	refreshJitterEntry.SetText(fmt.Sprintf("%.2f", cli.RefreshJitter))
+
+	tlsPortEntry := widget.NewEntry()
+	tlsPortEntry.SetText(fmt.Sprintf("%d", cli.TLSPort))
+
+	tlsFPEmtry := widget.NewEntry()
+	tlsFPEmtry.SetText(cli.TLSFingerprint)
+	tlsFPEmtry.PlaceHolder = "sha256 (auto-pinned on first connect)"
+
+	tlsMimicryCheck := widget.NewCheck("TLS mimicry (Chrome hello)", nil)
+	tlsMimicryCheck.SetChecked(cli.TLSMimicry)
+
+	tlsSNIEntry := widget.NewEntry()
+	tlsSNIEntry.SetText(cli.TLSSNI)
+	tlsSNIEntry.PlaceHolder = "whitelisted domain, e.g. www.yandex.ru"
 
 	saveBtn := widget.NewButton("Save", func() {
+		port, err := strconv.Atoi(portEntry.Text)
+		if err != nil || port <= 0 || port > 65535 {
+			dialog.ShowError(fmt.Errorf("invalid port: %q", portEntry.Text), a.mainWin)
+			return
+		}
+		rotMin, err := strconv.Atoi(rotMinEntry.Text)
+		if err != nil || rotMin < 0 {
+			dialog.ShowError(fmt.Errorf("invalid rotate_minutes: %q", rotMinEntry.Text), a.mainWin)
+			return
+		}
+		rotJit, err := strconv.ParseFloat(rotJitterEntry.Text, 64)
+		if err != nil || rotJit < 0 || rotJit >= 1 {
+			dialog.ShowError(fmt.Errorf("invalid rotate_jitter (0..0.9): %q", rotJitterEntry.Text), a.mainWin)
+			return
+		}
+		kaJit, err := strconv.ParseFloat(kaJitterEntry.Text, 64)
+		if err != nil || kaJit < 0 || kaJit >= 1 {
+			dialog.ShowError(fmt.Errorf("invalid keepalive_jitter (0..0.9): %q", kaJitterEntry.Text), a.mainWin)
+			return
+		}
+		refJit, err := strconv.ParseFloat(refreshJitterEntry.Text, 64)
+		if err != nil || refJit < 0 || refJit >= 1 {
+			dialog.ShowError(fmt.Errorf("invalid refresh_jitter (0..0.9): %q", refreshJitterEntry.Text), a.mainWin)
+			return
+		}
+		tlsPort, err := strconv.Atoi(tlsPortEntry.Text)
+		if err != nil || tlsPort < 0 || tlsPort > 65535 {
+			dialog.ShowError(fmt.Errorf("invalid tls_port (0=off): %q", tlsPortEntry.Text), a.mainWin)
+			return
+		}
+
+		old := a.config.Client
 		a.config.Client.ServerAddr = serverEntry.Text
-		a.config.Client.ServerPort = parsePort(portEntry.Text)
+		a.config.Client.ServerPort = port
 		a.config.Client.Username = usernameEntry.Text
 		a.config.Client.Password = passwordEntry.Text
 		a.config.Client.TUNName = tunNameEntry.Text
 		a.config.Client.TUNAddr = tunAddrEntry.Text
 		a.config.Client.AutoConnect = autoConnectCheck.Checked
-		dialog.ShowInformation("Settings", "Settings saved", a.mainWin)
+		a.config.Client.LockPath = lockEntry.Text
+		a.config.Client.RotateMinutes = rotMin
+		a.config.Client.RotateJitter = rotJit
+		a.config.Client.RotateRandomPort = rotRandCheck.Checked
+		a.config.Client.KeepaliveJitter = kaJit
+		a.config.Client.RefreshJitter = refJit
+		a.config.Client.TLSPort = tlsPort
+		a.config.Client.TLSFingerprint = tlsFPEmtry.Text
+		a.config.Client.TLSMimicry = tlsMimicryCheck.Checked
+		a.config.Client.TLSSNI = tlsSNIEntry.Text
+
+		if a.configPath != "" {
+			if err := config.Save(a.configPath, a.config); err != nil {
+				dialog.ShowError(fmt.Errorf("save client.yaml: %w", err), a.mainWin)
+				return
+			}
+		}
+
+		// Apply connection-affecting changes without restarting the app:
+		// rebuild transports with the new settings.
+		connChanged := old.ServerAddr != a.config.Client.ServerAddr ||
+			old.ServerPort != a.config.Client.ServerPort ||
+			old.Username != a.config.Client.Username ||
+			old.Password != a.config.Client.Password ||
+			old.PrivateKeyPath != a.config.Client.PrivateKeyPath ||
+			old.TLSPort != a.config.Client.TLSPort ||
+			old.TLSFingerprint != a.config.Client.TLSFingerprint ||
+			old.TLSMimicry != a.config.Client.TLSMimicry ||
+			old.TLSSNI != a.config.Client.TLSSNI
+		if connChanged && a.client != nil && a.client.IsRunning() {
+			go a.client.ReconnectNow()
+			dialog.ShowInformation("Settings",
+				"Saved to client.yaml — reconnecting with new settings…", a.mainWin)
+			return
+		}
+		dialog.ShowInformation("Settings",
+			"Saved to client.yaml — applies on next connect / restart (lock_path and TUN need a restart)", a.mainWin)
 	})
 	saveBtn.Importance = widget.HighImportance
 
@@ -388,10 +482,19 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 		widget.NewFormItem("Password", passwordEntry),
 		widget.NewFormItem("TUN Name", tunNameEntry),
 		widget.NewFormItem("TUN Address", tunAddrEntry),
+		widget.NewFormItem("Lock path", lockEntry),
+		widget.NewFormItem("Rotate min", rotMinEntry),
+		widget.NewFormItem("Rotate jitter", rotJitterEntry),
+		widget.NewFormItem("Rand port", rotRandCheck),
+		widget.NewFormItem("KA jitter", kaJitterEntry),
+		widget.NewFormItem("Refresh jitter", refreshJitterEntry),
+		widget.NewFormItem("TLS port", tlsPortEntry),
+		widget.NewFormItem("TLS fingerprint", tlsFPEmtry),
+		widget.NewFormItem("TLS mimicry", tlsMimicryCheck),
+		widget.NewFormItem("TLS SNI", tlsSNIEntry),
 	)
 
-	return container.NewBorder(nil,
-		container.NewVBox(lockInfo, rotInfo, autoConnectCheck), nil, saveBtn, form)
+	return container.NewBorder(nil, autoConnectCheck, nil, saveBtn, form)
 }
 
 func (a *App) createHelpTab() fyne.CanvasObject {

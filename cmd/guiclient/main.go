@@ -49,7 +49,7 @@ func main() {
 	}
 	logger.Info("single-instance lock", zap.String("path", lockPath))
 
-	a := gui.New(cfg, logger)
+	a := gui.New(cfg, logger, *configPath)
 
 	if cfg.Client.AutoConnect {
 		go a.StartClient()

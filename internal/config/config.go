@@ -26,6 +26,12 @@ type ServerConfig struct {
 	TUNNetmask      string        `yaml:"tun_netmask"`
 	MTU             int           `yaml:"mtu"`
 	VPNUsers        []string      `yaml:"vpn_users"`
+	// TLS listener (F): >0 enables SSH-over-TLS on this port. Can be added
+	// to a RUNNING server via server.yaml (mtime watcher) — no restart.
+	// Cert/key files are auto-generated on first enable when missing.
+	TLSPort int    `yaml:"tls_port"`
+	TLSCert string `yaml:"tls_cert"`
+	TLSKey  string `yaml:"tls_key"`
 }
 
 type ClientConfig struct {
@@ -50,6 +56,27 @@ type ClientConfig struct {
 	// flows are less obvious to ISP DPI.
 	RotateMinutes int     `yaml:"rotate_minutes"`
 	RotateJitter  float64 `yaml:"rotate_jitter"`
+	// RotateRandomPort: on each planned rotation the main transport dials a
+	// RANDOM port from [server_port]+extra_ports (default true) — the dst
+	// port a DPI might pin to keeps changing.
+	RotateRandomPort bool `yaml:"rotate_random_port"`
+	// KeepaliveJitter: ±fraction applied to the SSH keepalive interval
+	// (default 0.5 → 15s ±7.5s instead of a metronome) plus random payload
+	// sizes (0-63 bytes) so timing/size signatures vary.
+	KeepaliveJitter float64 `yaml:"keepalive_jitter"`
+	// RefreshJitter: ±fraction applied to the channel ProactiveRefresh
+	// interval (default 0.3).
+	RefreshJitter float64 `yaml:"refresh_jitter"`
+	// TLSPort >0: dial the server over TLS on this port (0 = plain SSH).
+	// TLSFingerprint (sha256 hex of the server cert) is TOFU-pinned on the
+	// first connect and then verified.
+	TLSPort        int    `yaml:"tls_port"`
+	TLSFingerprint string `yaml:"tls_fingerprint"`
+	// TLSMimicry (F2): ClientHello shaped like Chrome via utls + ServerName
+	// = a whitelisted popular domain (TLSSNI) — DPI sees "ordinary browser
+	// HTTPS". F1 (mimicry off) uses Go's standard TLS hello.
+	TLSMimicry bool   `yaml:"tls_mimicry"`
+	TLSSNI     string `yaml:"tls_sni"`
 }
 
 type ChannelsConfig struct {
@@ -88,6 +115,16 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
+// Save writes cfg back to path as YAML — the GUI Settings page persists all
+// settings here (client.yaml remains the manual fallback).
+func Save(path string, cfg *Config) error {
+	data, err := yaml.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0o644)
+}
+
 func DefaultConfig() *Config {
 	return &Config{
 		Server: ServerConfig{
@@ -108,8 +145,11 @@ func DefaultConfig() *Config {
 			TUNAddr:     "10.8.0.2",
 			TUNNetmask:  "255.255.255.0",
 			MTU:         1280,
-			AutoConnect:  true,
-			RotateJitter: 0.3,
+			AutoConnect:        true,
+			RotateJitter:       0.3,
+			RotateRandomPort:   true,
+			KeepaliveJitter:    0.5,
+			RefreshJitter:      0.3,
 		},
 		Channels: ChannelsConfig{
 			MinRead:     2,

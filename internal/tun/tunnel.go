@@ -33,7 +33,7 @@ func putBuf(b *[]byte) {
 
 type Tunnel struct {
 	iface      *Interface
-	manager    *channel.Manager
+	channels   channel.Provider
 	balancer   *balancer.Balancer
 	compressor compress.Compressor
 	mtu        int
@@ -49,11 +49,13 @@ type Tunnel struct {
 	droppedOut uint64
 }
 
-func NewTunnel(iface *Interface, manager *channel.Manager, compressor compress.Compressor, mtu int, logger *zap.Logger) *Tunnel {
-	bal := balancer.NewBalancer(manager, balancer.StrategyWeightedRoundRobin, logger)
+// NewTunnel takes a channel.Provider — *channel.Set (desktop: main +
+// extra-port + TLS transports) or a bare *channel.Manager (mobile).
+func NewTunnel(iface *Interface, channels channel.Provider, compressor compress.Compressor, mtu int, logger *zap.Logger) *Tunnel {
+	bal := balancer.NewBalancer(channels, balancer.StrategyWeightedRoundRobin, logger)
 	return &Tunnel{
 		iface:      iface,
-		manager:    manager,
+		channels:   channels,
 		balancer:   bal,
 		compressor: compressor,
 		mtu:        mtu,
@@ -166,7 +168,7 @@ func (t *Tunnel) writeToChannels() {
 }
 
 func (t *Tunnel) readFromChannels() {
-	channels := t.manager.GetReadChannels()
+	channels := t.channels.GetReadChannels()
 	for _, ch := range channels {
 		go t.readFromChannel(ch)
 	}
@@ -176,11 +178,11 @@ func (t *Tunnel) readFromChannels() {
 		case <-t.stopCh:
 			return
 		case <-time.After(500 * time.Millisecond):
-			newChannels := t.manager.GetReadChannels()
+			newChannels := t.channels.GetReadChannels()
 			for _, ch := range newChannels {
 				found := false
 				for _, existing := range channels {
-					if existing.ID == ch.ID {
+					if existing == ch {
 						found = true
 						break
 					}
