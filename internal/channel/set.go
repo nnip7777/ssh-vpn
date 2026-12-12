@@ -16,6 +16,9 @@ type Provider interface {
 	GetReadChannels() []*Channel
 	Drop(ch *Channel)
 	GetStats() map[uint16]Stats
+	// Flow-pinned selection: same packet flow → same channel.
+	PickRead(flow uint32) *Channel
+	PickWrite(flow uint32) *Channel
 }
 
 // Set is a thread-safe collection of Managers.
@@ -138,6 +141,36 @@ func (s *Set) AllChannels() []*Channel {
 		out = append(out, m.GetWriteChannels()...)
 	}
 	return out
+}
+
+// PickRead/PickWrite: flow-pinned selection across managers — prefer the
+// manager at flow%n, scan the rest if it has no usable channel.
+func (s *Set) PickRead(flow uint32) *Channel {
+	ms := s.snapshot()
+	if len(ms) == 0 {
+		return nil
+	}
+	start := int(flow % uint32(len(ms)))
+	for i := 0; i < len(ms); i++ {
+		if ch := ms[(start+i)%len(ms)].PickRead(flow); ch != nil {
+			return ch
+		}
+	}
+	return nil
+}
+
+func (s *Set) PickWrite(flow uint32) *Channel {
+	ms := s.snapshot()
+	if len(ms) == 0 {
+		return nil
+	}
+	start := int(flow % uint32(len(ms)))
+	for i := 0; i < len(ms); i++ {
+		if ch := ms[(start+i)%len(ms)].PickWrite(flow); ch != nil {
+			return ch
+		}
+	}
+	return nil
 }
 
 // GetStats merges stats of all managers (IDs may collide across managers —

@@ -20,10 +20,10 @@ const (
 )
 
 type Balancer struct {
-	channels   channel.Provider
-	strategy   Strategy
-	mu         sync.RWMutex
-	logger     *zap.Logger
+	channels channel.Provider
+	strategy Strategy
+	mu       sync.RWMutex
+	logger   *zap.Logger
 }
 
 // NewBalancer takes a channel.Provider — *channel.Set (desktop: main +
@@ -36,26 +36,48 @@ func NewBalancer(channels channel.Provider, strategy Strategy, logger *zap.Logge
 	}
 }
 
+// Read: flow-pinned pick (same flow → same channel → no reorder), with ONE
+// fallback pick if the pinned channel turns out dead — re-reading on another
+// channel is always safe (nothing was consumed).
 func (b *Balancer) Read(p []byte) (int, error) {
-	ch := b.selectReadChannel()
-	if ch == nil {
-		return 0, io.ErrClosedPipe
-	}
-
-	n, err := ch.Read(p)
-	if err != nil {
+	var lastErr error = io.ErrClosedPipe
+	for attempt := 0; attempt < 2; attempt++ {
+		var ch *channel.Channel
+		if flow, ok := channel.HashPacketFlow(p); ok && attempt == 0 {
+			ch = b.channels.PickRead(flow)
+		} else {
+			ch = b.selectReadChannel()
+		}
+		if ch == nil {
+			if attempt == 0 {
+				continue
+			}
+			return 0, io.ErrClosedPipe
+		}
+		n, err := ch.Read(p)
+		if err == nil {
+			return n, nil
+		}
 		b.logger.Warn("read channel error",
 			zap.Uint16("id", ch.ID),
 			zap.Error(err))
 		b.channels.Drop(ch)
-		return b.Read(p)
+		lastErr = err
 	}
-
-	return n, nil
+	return 0, lastErr
 }
 
+// Write: flow-pinned pick. On error the channel is dropped and the packet is
+// NOT resent — a framed write may have put PARTIAL bytes on the wire; resending
+// would inject a duplicate prefix and corrupt the stream. One lost packet is
+// recovered cleanly by TCP; corruption is not.
 func (b *Balancer) Write(p []byte) (int, error) {
-	ch := b.selectWriteChannel()
+	var ch *channel.Channel
+	if flow, ok := channel.HashPacketFlow(p); ok {
+		ch = b.channels.PickWrite(flow)
+	} else {
+		ch = b.selectWriteChannel()
+	}
 	if ch == nil {
 		return 0, io.ErrClosedPipe
 	}
@@ -66,7 +88,7 @@ func (b *Balancer) Write(p []byte) (int, error) {
 			zap.Uint16("id", ch.ID),
 			zap.Error(err))
 		b.channels.Drop(ch)
-		return b.Write(p)
+		return n, err
 	}
 
 	return n, nil

@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"encoding/binary"
+	"fmt"
 	"io"
 )
 
@@ -48,6 +49,10 @@ func ReadPacket(r io.Reader) (*Packet, error) {
 	}
 
 	if p.Length > 0 {
+		// Sanity: a corrupt/hostile length must not trigger a huge alloc.
+		if p.Length > 65535 {
+			return nil, fmt.Errorf("protocol: frame length %d exceeds limit", p.Length)
+		}
 		p.Data = make([]byte, p.Length)
 		if _, err := io.ReadFull(r, p.Data); err != nil {
 			return nil, err

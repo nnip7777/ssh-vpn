@@ -1218,9 +1218,19 @@ func (c *Client) channelPlanFor(port int, useTLS bool) (reads, writes int) {
 	} else {
 		group = append([]int{c.config.Client.ServerPort}, c.config.Client.ExtraPorts...)
 	}
+	n := len(group)
 	for i, p := range group {
 		if p == port {
-			if i < 4 {
+			if n <= 2 {
+				// tiny group: first read, rest write
+				if i == 0 {
+					return 1, 0
+				}
+				return 0, 1
+			}
+			// Last2 ports of the group are WRITE, the rest READ —
+			//6 ports →4R+2W,8 ports →6R+2W (R1..R6 / W1..W2).
+			if i < n-2 {
 				return 1, 0
 			}
 			return 0, 1

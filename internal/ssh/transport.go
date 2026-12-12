@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nnip7777/ssh-vpn/internal/channel"
+	"github.com/nnip7777/ssh-vpn/internal/protocol"
 	"github.com/nnip7777/ssh-vpn/internal/tun"
 	utls "github.com/refraction-networking/utls"
 	"go.uber.org/zap"
@@ -699,11 +700,22 @@ func (s *Server) clientWriter(client *ClientSession) {
 			client.mu.RLock()
 			ver := len(client.channels)
 			if ver != lastVer {
-				client.readChs = client.readChs[:0]
+				// Stable order (map iteration is random) so flow→channel
+				// pinning stays consistent between rebuilds.
+				type rc struct {
+					id uint16
+					ch ssh.Channel
+				}
+				var tmp []rc
 				for id, ch := range client.channels {
 					if client.types[id] == "vpn-read" {
-						client.readChs = append(client.readChs, ch)
+						tmp = append(tmp, rc{id, ch})
 					}
+				}
+				sort.Slice(tmp, func(i, j int) bool { return tmp[i].id < tmp[j].id })
+				client.readChs = client.readChs[:0]
+				for _, t := range tmp {
+					client.readChs = append(client.readChs, t.ch)
 				}
 				lastVer = ver
 			}
@@ -711,8 +723,23 @@ func (s *Server) clientWriter(client *ClientSession) {
 			client.mu.RUnlock()
 
 			if len(readChs) > 0 {
-				idx := atomic.AddUint64(&rrIndex, 1) % uint64(len(readChs))
-				readChs[idx].Write(data)
+				// Flow-pinned: same flow → same channel (no cross-channel
+				// reorder for one TCP stream); non-IP falls back to round-robin.
+				idx := len(readChs) - 1
+				if flow, ok := channel.HashPacketFlow(data); ok {
+					idx = int(flow % uint32(len(readChs)))
+				} else {
+					idx = int(atomic.AddUint64(&rrIndex, 1) % uint64(len(readChs)))
+				}
+				// Frame here: readChs are raw ssh.Channel (bypass Channel.Write);
+				// the client's Channel.Read expects protocol frames.
+				framed := make([]byte, protocol.HeaderSize+len(data))
+				framed[2] = protocol.ChannelTypeRead
+				framed[3] = protocol.MsgData
+				binary.BigEndian.PutUint32(framed[4:8], uint32(atomic.AddUint64(&rrIndex, 1)))
+				binary.BigEndian.PutUint32(framed[8:12], uint32(len(data)))
+				copy(framed[protocol.HeaderSize:], data)
+				readChs[idx].Write(framed)
 			}
 		}
 	}
@@ -903,9 +930,10 @@ func (s *Server) handleChannelData(client *ClientSession, channelID uint16, ch s
 
 	s.incStat("ch_opened")
 
-	buf := make([]byte, 32*1024)
+	// Framed read: exact IP packet boundaries (raw stream reads coalesced
+	// two packets under load → invalid frames → TCP retransmit storms).
 	for {
-		n, err := ch.Read(buf)
+		pkt, err := protocol.ReadPacket(ch)
 		if err != nil {
 			if err != io.EOF {
 				s.incStat("ch_errors")
@@ -913,14 +941,12 @@ func (s *Server) handleChannelData(client *ClientSession, channelID uint16, ch s
 			s.incStat("ch_closed")
 			return
 		}
-
-		if n > 0 {
-			pkt := make([]byte, n)
-			copy(pkt, buf[:n])
-			select {
-			case s.toTUN <- pkt:
-			default:
-			}
+		if pkt.MsgType != protocol.MsgData {
+			continue
+		}
+		select {
+		case s.toTUN <- pkt.Data:
+		default:
 		}
 	}
 }

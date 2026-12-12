@@ -1,10 +1,13 @@
 package channel
 
 import (
+	"encoding/binary"
 	"io"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/nnip7777/ssh-vpn/internal/protocol"
 
 	"go.uber.org/zap"
 )
@@ -54,6 +57,8 @@ type Channel struct {
 	// CreatedAt is the channel lifetime start (monitor shows uptime).
 	CreatedAt time.Time
 
+	writeSeq uint32 // framed-packet sequence (debug/telemetry)
+
 	mu     sync.RWMutex
 	closed bool
 	logger *zap.Logger
@@ -75,6 +80,10 @@ func NewChannel(id uint16, channelType ChannelType, reader io.ReadCloser, writer
 	}
 }
 
+// Read returns EXACTLY one framed payload. SSH channels are byte streams:
+// a raw Read can coalesce two IP packets into one buffer (or truncate one),
+// corrupting the TUN stream → mass TCP retransmits. protocol.ReadPacket
+// restores packet boundaries regardless of how the stream chunks arrive.
 func (c *Channel) Read(p []byte) (int, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -83,18 +92,30 @@ func (c *Channel) Read(p []byte) (int, error) {
 		return 0, io.ErrClosedPipe
 	}
 
-	n, err := c.Reader.Read(p)
-	if n > 0 {
-		atomic.AddUint64(&c.Stats.BytesRecv, uint64(n))
+	for {
+		pkt, err := protocol.ReadPacket(c.Reader)
+		if err != nil {
+			if err != io.EOF && err != io.ErrClosedPipe {
+				atomic.AddUint64(&c.Stats.Errors, 1)
+			}
+			return 0, err
+		}
+		if pkt.MsgType != protocol.MsgData {
+			continue // ignore unknown in-band types
+		}
+		n := copy(p, pkt.Data)
+		atomic.AddUint64(&c.Stats.BytesRecv, uint64(len(pkt.Data)))
 		atomic.AddUint64(&c.Stats.PacketsRecv, 1)
 		c.Stats.LastActivity = time.Now()
+		return n, nil
 	}
-	if err != nil && err != io.EOF {
-		atomic.AddUint64(&c.Stats.Errors, 1)
-	}
-	return n, err
 }
 
+// Write frames the payload (12-byte protocol header + data) in a SINGLE
+// write so the peer's ReadPacket sees exact packet boundaries. On ANY
+// short/failed write the framed stream is corrupt — the channel must be
+// dropped (caller must NOT resend: a duplicate prefix would corrupt the
+// stream far worse than one lost packet, which TCP recovers cleanly).
 func (c *Channel) Write(p []byte) (int, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -103,16 +124,26 @@ func (c *Channel) Write(p []byte) (int, error) {
 		return 0, io.ErrClosedPipe
 	}
 
-	n, err := c.Writer.Write(p)
-	if n > 0 {
-		atomic.AddUint64(&c.Stats.BytesSent, uint64(n))
-		atomic.AddUint64(&c.Stats.PacketsSent, 1)
-		c.Stats.LastActivity = time.Now()
-	}
-	if err != nil {
+	framed := make([]byte, protocol.HeaderSize+len(p))
+	binary.BigEndian.PutUint16(framed[0:2], c.ID)
+	framed[2] = uint8(c.Type)
+	framed[3] = protocol.MsgData
+	binary.BigEndian.PutUint32(framed[4:8], atomic.AddUint32(&c.writeSeq, 1))
+	binary.BigEndian.PutUint32(framed[8:12], uint32(len(p)))
+	copy(framed[protocol.HeaderSize:], p)
+
+	n, err := c.Writer.Write(framed)
+	if err != nil || n < len(framed) {
 		atomic.AddUint64(&c.Stats.Errors, 1)
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+		return 0, err
 	}
-	return n, err
+	atomic.AddUint64(&c.Stats.BytesSent, uint64(len(p)))
+	atomic.AddUint64(&c.Stats.PacketsSent, 1)
+	c.Stats.LastActivity = time.Now()
+	return len(p), nil
 }
 
 func (c *Channel) Close() error {
@@ -335,6 +366,42 @@ func (m *Manager) GetWriteChannels() []*Channel {
 	result := make([]*Channel, len(m.WriteChannels))
 	copy(result, m.WriteChannels)
 	return result
+}
+
+// PickRead/PickWrite choose a channel deterministically for a flow hash —
+// same flow → same channel (no cross-channel reorder). Prefers a healthy
+// channel starting at the hashed index; falls back to the hashed one even if
+// "unhealthy" (starvation fix: an idle channel must stay usable).
+func (m *Manager) PickRead(flow uint32) *Channel {
+	m.readMu.RLock()
+	defer m.readMu.RUnlock()
+	if len(m.ReadChannels) == 0 {
+		return nil
+	}
+	idx := int(flow % uint32(len(m.ReadChannels)))
+	for i := 0; i < len(m.ReadChannels); i++ {
+		ch := m.ReadChannels[(idx+i)%len(m.ReadChannels)]
+		if ch.IsHealthy(m.Timeout) {
+			return ch
+		}
+	}
+	return m.ReadChannels[idx]
+}
+
+func (m *Manager) PickWrite(flow uint32) *Channel {
+	m.writeMu.RLock()
+	defer m.writeMu.RUnlock()
+	if len(m.WriteChannels) == 0 {
+		return nil
+	}
+	idx := int(flow % uint32(len(m.WriteChannels)))
+	for i := 0; i < len(m.WriteChannels); i++ {
+		ch := m.WriteChannels[(idx+i)%len(m.WriteChannels)]
+		if ch.IsHealthy(m.Timeout) {
+			return ch
+		}
+	}
+	return m.WriteChannels[idx]
 }
 
 func (m *Manager) GetNextWriteChannel() *Channel {

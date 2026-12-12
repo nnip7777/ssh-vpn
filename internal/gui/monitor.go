@@ -40,6 +40,7 @@ type monitorUI struct {
 type portSnapshot struct {
 	label      string // "SSH:2223" / "TLS:8443"
 	role       string // "R" or "W" — this port's single channel type
+	num        int    // sequential number in its column: R1..Rn / W1..Wm
 	alive      bool
 	connecting bool // planned in config, not dialed yet — neutral, not red
 	problem    bool // errors/throttle/down/rebuild → gauge red
@@ -261,8 +262,10 @@ func (a *App) refreshMonitor(m *monitorUI) {
 			a.LogInfo("MONITOR", tr.Label, "восстановлен ✓")
 		}
 		if tr.Role == "W" {
+			pg.num = len(writeRows) + 1
 			writeRows = append(writeRows, pg)
 		} else {
+			pg.num = len(readRows) + 1
 			readRows = append(readRows, pg)
 		}
 	}
@@ -426,13 +429,15 @@ func (a *App) makeGaugeRow(p portSnapshot, totalAll uint64) fyne.CanvasObject {
 	labelText.TextSize = fs + 1
 	labelText.TextStyle = fyne.TextStyle{Bold: true, Monospace: true}
 
-	dir, dirN := "R", p.readN
+	dir := "R"
 	traffic := fmt.Sprintf("IN:%s", fmtBytes(p.bytesIn))
 	if p.role == "W" {
-		dir, dirN = "W", p.writeN
+		dir = "W"
 		traffic = fmt.Sprintf("OUT:%s", fmtBytes(p.bytesOut))
 	}
-	meta := fmt.Sprintf("%s%d", dir, dirN)
+	// Sequential number within its column: R1..Rn / W1..Wm (not the
+	// per-port channel count, which is always1 under the1:1 plan).
+	meta := fmt.Sprintf("%s%d", dir, p.num)
 	switch {
 	case p.connecting:
 		meta += " · connect…"
