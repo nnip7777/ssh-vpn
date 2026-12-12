@@ -32,11 +32,11 @@ const (
 )
 
 type LogEntry struct {
-	Time      time.Time
-	Level     LogLevel
-	Status    string
-	Module    string
-	Message   string
+	Time    time.Time
+	Level   LogLevel
+	Status  string
+	Module  string
+	Message string
 }
 
 type LogManager struct {
@@ -55,7 +55,7 @@ func (lm *LogManager) Init() error {
 	lm.gzipOldLogs(logDir)
 
 	dateStr := time.Now().Format("2006-01-02")
-	fileName := filepath.Join(logDir, fmt.Sprintf("ssh-vpn_%s.log", dateStr))
+	fileName := filepath.Join(logDir, fmt.Sprintf("ssh-vpn-client_%s.log", dateStr))
 
 	f, err := os.OpenFile(fileName, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
@@ -82,10 +82,10 @@ func (lm *LogManager) gzipOldLogs(logDir string) {
 			continue
 		}
 		name := e.Name()
-		if !strings.HasPrefix(name, "ssh-vpn_") || !strings.HasSuffix(name, ".log") {
+		if !strings.HasPrefix(name, "ssh-vpn-client_") || !strings.HasSuffix(name, ".log") {
 			continue
 		}
-		datePart := strings.TrimPrefix(name, "ssh-vpn_")
+		datePart := strings.TrimPrefix(name, "ssh-vpn-client_")
 		datePart = strings.TrimSuffix(datePart, ".log")
 		if datePart == today {
 			continue
@@ -217,17 +217,17 @@ func levelColor(l LogLevel) color.Color {
 }
 
 type logUI struct {
-	manager       *LogManager
-	list          *widget.List
-	searchEntry   *widget.Entry
-	levelSelect   *widget.Select
+	manager        *LogManager
+	list           *widget.List
+	searchEntry    *widget.Entry
+	levelSelect    *widget.Select
 	fontSizeSlider *widget.Slider
-	fontSizeLabel *canvas.Text
-	fontSize      float64
-	autoScroll    bool
-	autoScrollChk *widget.Check
-	selected      map[int]bool
-	refreshCh     chan struct{}
+	fontSizeLabel  *canvas.Text
+	fontSize       float64
+	autoScroll     bool
+	autoScrollChk  *widget.Check
+	selected       map[int]bool
+	refreshCh      chan struct{}
 }
 
 func (a *App) createLogDashboard() fyne.CanvasObject {
@@ -250,11 +250,11 @@ func (a *App) createLogTab() fyne.CanvasObject {
 	a.logManager = lm
 
 	ui := &logUI{
-		manager:   lm,
-		fontSize:  12,
+		manager:    lm,
+		fontSize:   12,
 		autoScroll: true,
-		selected:  make(map[int]bool),
-		refreshCh: make(chan struct{}, 1),
+		selected:   make(map[int]bool),
+		refreshCh:  make(chan struct{}, 1),
 	}
 
 	ui.searchEntry = widget.NewEntry()

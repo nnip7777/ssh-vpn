@@ -41,7 +41,7 @@ func main() {
 		lvl = zapcore.InfoLevel
 	}
 
-	logger, logWriter := logutil.NewLogger("log", "ssh-vpn-client", lvl)
+	logger, logWriter := logutil.NewLogger("log", "ssh-vpn-cli", lvl)
 	defer logger.Sync()
 	defer logWriter.Close()
 
