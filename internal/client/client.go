@@ -1394,6 +1394,9 @@ func (c *Client) GetStats() map[string]interface{} {
 		dropIn, dropOut := c.tunnel.GetDropped()
 		stats["dropped_in"] = dropIn
 		stats["dropped_out"] = dropOut
+		dq, dt := c.tunnel.GetDropDetails()
+		stats["dropped_queue"] = dq
+		stats["dropped_tun"] = dt
 	}
 
 	stats["running"] = c.running

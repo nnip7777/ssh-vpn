@@ -45,8 +45,11 @@ type Tunnel struct {
 	toChannels   chan []byte
 	fromChannels chan []byte
 
-	droppedIn  uint64
-	droppedOut uint64
+	droppedIn  uint64 // local TUN → tunnel queue full (upload)
+	droppedOut uint64 // tunnel → channel write errors (upload)
+	// Split DROP_OUT so the next diagnosis is exact:
+	droppedQueue uint64 // download: fromChannels overflow (drain too slow)
+	tunWriteDrop uint64 // download: TUN write failed even after retries
 }
 
 // NewTunnel takes a channel.Provider — *channel.Set (desktop: main +
@@ -145,7 +148,22 @@ func (t *Tunnel) writeToTUN() {
 		case <-t.stopCh:
 			return
 		case pkt := <-t.fromChannels:
-			if _, err := t.iface.Write(pkt); err != nil {
+			// Retry a couple of times (utun can transiently refuse writes);
+			// a lost inner packet forces an end-to-end TCP retransmit → the
+			// visible "video froze for1-2s" stall.
+			var err error
+			for attempt := 0; attempt < 3; attempt++ {
+				if _, err = t.iface.Write(pkt); err == nil {
+					break
+				}
+				select {
+				case <-t.stopCh:
+					return
+				case <-time.After(20 * time.Millisecond):
+				}
+			}
+			if err != nil {
+				atomic.AddUint64(&t.tunWriteDrop, 1)
 				t.logger.Error("failed to write to TUN", zap.Error(err))
 			}
 		}
@@ -233,7 +251,7 @@ func (t *Tunnel) readFromChannel(ch *channel.Channel) {
 		select {
 		case t.fromChannels <- pkt:
 		default:
-			atomic.AddUint64(&t.droppedOut, 1)
+			atomic.AddUint64(&t.droppedQueue, 1)
 		}
 	}
 }
@@ -246,6 +264,11 @@ func (t *Tunnel) IsRunning() bool {
 
 func (t *Tunnel) GetDropped() (in, out uint64) {
 	return atomic.LoadUint64(&t.droppedIn), atomic.LoadUint64(&t.droppedOut)
+}
+
+// GetDropDetails exposes the split download-side drop counters.
+func (t *Tunnel) GetDropDetails() (queue, tunWrite uint64) {
+	return atomic.LoadUint64(&t.droppedQueue), atomic.LoadUint64(&t.tunWriteDrop)
 }
 
 type TunnelPool struct {

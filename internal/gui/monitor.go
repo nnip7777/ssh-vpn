@@ -327,8 +327,12 @@ func (a *App) refreshMonitor(m *monitorUI) {
 
 	dropIn, _ := stats["dropped_in"].(uint64)
 	dropOut, _ := stats["dropped_out"].(uint64)
-	m.statsLabel.Text = fmt.Sprintf("ERR:%d  RETR:%d  DROP_IN:%d  DROP_OUT:%d",
-		totalErrors, totalRetransmits, dropIn, dropOut)
+	dropQ, _ := stats["dropped_queue"].(uint64)
+	dropT, _ := stats["dropped_tun"].(uint64)
+	// DROP_Q = download queue overflow (drain slow); DROP_TUN = TUN write
+	// failures after retries; DROP_OUT = channel write errors (upload).
+	m.statsLabel.Text = fmt.Sprintf("ERR:%d RETR:%d DROP_IN:%d DROP_OUT:%d DROP_Q:%d DROP_TUN:%d",
+		totalErrors, totalRetransmits, dropIn, dropOut, dropQ, dropT)
 	m.statsLabel.Refresh()
 
 	if a.monTotalIn != nil {
