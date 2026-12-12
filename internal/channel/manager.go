@@ -310,7 +310,13 @@ func (m *Manager) GetNextReadChannel() *Channel {
 		}
 	}
 
-	return nil
+	// Fallback: an idle-but-open channel must stay selectable — otherwise it
+	// never receives traffic, never becomes healthy again, and the pool
+	// silently shrinks (starvation:4 read ports → only3 carrying data).
+	// If it is truly dead, the read/write errors → Drop → plan top-up
+	// replaces it with a fresh channel.
+	idx := atomic.AddUint64(&m.readIndex, 1) % uint64(len(m.ReadChannels))
+	return m.ReadChannels[idx]
 }
 
 func (m *Manager) GetReadChannels() []*Channel {
@@ -347,7 +353,9 @@ func (m *Manager) GetNextWriteChannel() *Channel {
 		}
 	}
 
-	return nil
+	// Same starvation fix as reads — see GetNextReadChannel.
+	idx := atomic.AddUint64(&m.writeIndex, 1) % uint64(len(m.WriteChannels))
+	return m.WriteChannels[idx]
 }
 
 func (m *Manager) GetControlChannel() *Channel {
