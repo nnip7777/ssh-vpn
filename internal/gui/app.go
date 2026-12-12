@@ -39,6 +39,9 @@ type StatusUpdate struct {
 	Connected bool
 	Running   bool
 	Error     string
+	// Notice is a non-fatal connection event (reconnect, TLS fallback) —
+	// shown in the statusbar only, no popup.
+	Notice string
 }
 
 func New(cfg *config.Config, logger *zap.Logger, configPath string) *App {
@@ -111,6 +114,12 @@ func (a *App) StartClient() {
 	}
 
 	c.SetConfigPath(a.configPath)
+	c.SetNoticeHook(func(msg string) {
+		select {
+		case a.statusCh <- StatusUpdate{Notice: msg}:
+		default: // never block the connection goroutine on a full UI channel
+		}
+	})
 
 	a.LogInfo("CONNECT", "Client", "Connecting to server...")
 	if err := c.Connect(); err != nil {

@@ -72,6 +72,10 @@ type Client struct {
 	// configPath (when set) lets the client persist TOFU/TLS-adoption
 	// decisions back to client.yaml.
 	configPath string
+
+	// noticeFn surfaces human-readable connection events to the UI
+	// (reconnect start/fallback/give-up) without spamming popups.
+	noticeFn func(string)
 }
 
 func New(cfg *config.Config, logger *zap.Logger) (*Client, error) {
@@ -159,6 +163,35 @@ func (c *Client) SetConfigPath(path string) {
 	c.mu.Lock()
 	c.configPath = path
 	c.mu.Unlock()
+}
+
+// SetNoticeHook registers a UI callback for connection notices (nil-safe).
+func (c *Client) SetNoticeHook(fn func(string)) {
+	c.mu.Lock()
+	c.noticeFn = fn
+	c.mu.Unlock()
+}
+
+func (c *Client) notify(msg string) {
+	c.mu.Lock()
+	fn := c.noticeFn
+	c.mu.Unlock()
+	if fn != nil {
+		fn(msg)
+	}
+}
+
+// extrasAliveLocked reports whether any extra-port transport still carries
+// traffic. c.mu must be held.
+func (c *Client) extrasAliveLocked() bool {
+	c.extraMu.Lock()
+	defer c.extraMu.Unlock()
+	for _, ec := range c.extraConns {
+		if ec.transport != nil && ec.transport.IsConnected() {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Client) persistConfig() {
@@ -260,7 +293,16 @@ func (c *Client) Connect() error {
 	)
 	c.prepareTLS(transport)
 
-	if err := transport.Connect(); err != nil {
+	err = transport.Connect()
+	if err != nil && c.config.Client.TLSPort > 0 {
+		// Initial TLS dial failed — try plain SSH before giving up.
+		transport = sshtransport.NewTransport(
+			fmt.Sprintf("%s:%d", c.config.Client.ServerAddr, c.config.Client.ServerPort),
+			sshCfg, c.logger,
+		)
+		err = transport.Connect()
+	}
+	if err != nil {
 		c.mu.Unlock()
 		return fmt.Errorf("failed to connect: %w", err)
 	}
@@ -666,9 +708,13 @@ func (c *Client) reconnectEx(closeExtras, refreshRoutes bool, dialPort int) {
 
 	if closeExtras {
 		c.logger.Warn("connection lost, attempting to reconnect")
+		c.notify("connection lost — reconnecting…")
 	}
 
 	// Capture stopCh generation for abort checks during this attempt cycle.
+	// Deliberately NOT torn down here: the tunnel and the extra-port
+	// transports — with the Set data path they keep carrying traffic while
+	// the main transport is rebuilt (ISP kills TLS → SSH extras stay live).
 	c.mu.Lock()
 	if !c.running {
 		c.mu.Unlock()
@@ -676,14 +722,8 @@ func (c *Client) reconnectEx(closeExtras, refreshRoutes bool, dialPort int) {
 	}
 	stopCh := c.stopCh
 	c.rebuildSSHConfig() // Settings edits apply on every reconnect
-	if c.tunnel != nil {
-		c.tunnel.Stop()
-	}
 	if c.transport != nil {
 		c.transport.Close()
-	}
-	if closeExtras {
-		c.closeExtraConnsLocked()
 	}
 	c.channelMgr.CloseAll()
 	c.mu.Unlock()
@@ -707,9 +747,19 @@ func (c *Client) reconnectEx(closeExtras, refreshRoutes bool, dialPort int) {
 	fail := func() {
 		c.logger.Error("failed to reconnect after 5 attempts")
 		c.mu.Lock()
-		if c.running {
-			c.stopLocked()
+		if !c.running {
+			c.mu.Unlock()
+			return
 		}
+		if c.extrasAliveLocked() {
+			// Main is down but extra ports still carry traffic — do NOT
+			// stop; the monitor keeps retrying every tick.
+			c.mu.Unlock()
+			c.notify("main connection failed — traffic continues via extra ports; retrying")
+			return
+		}
+		c.notify("connection failed — no live transports, giving up")
+		c.stopLocked()
 		c.mu.Unlock()
 	}
 
@@ -737,7 +787,21 @@ func (c *Client) reconnectEx(closeExtras, refreshRoutes bool, dialPort int) {
 		)
 		c.prepareTLS(transport)
 
-		if err := transport.Connect(); err != nil {
+		err = transport.Connect()
+		if err != nil && c.config.Client.TLSPort > 0 {
+			// ISP may kill the TLS port specifically — fall back to plain
+			// SSH on the same host so connectivity never dies completely.
+			c.logger.Warn("TLS connect failed, falling back to plain SSH",
+				zap.Int("port", targetPort), zap.Error(err))
+			c.notify("TLS blocked — falling back to plain SSH")
+			transport = sshtransport.NewTransport(
+				fmt.Sprintf("%s:%d", c.config.Client.ServerAddr, targetPort),
+				sshCfg,
+				c.logger,
+			)
+			err = transport.Connect()
+		}
+		if err != nil {
 			c.logger.Warn("reconnect failed", zap.Int("port", targetPort), zap.Error(err))
 			if i >= 3 && !sleepOrStop(time.Duration(i-2)*time.Second) {
 				return
@@ -785,16 +849,8 @@ func (c *Client) reconnectEx(closeExtras, refreshRoutes bool, dialPort int) {
 		c.negotiator = negotiator
 		c.transport = transport
 		c.handshake = handshake
-		c.tunnel = tun.NewTunnel(c.tunIface, c.chanSet, c.compressor, c.config.Client.MTU, c.logger)
-		if err := c.tunnel.Start(); err != nil {
-			c.mu.Unlock()
-			transport.Close()
-			c.logger.Error("failed to restart tunnel after reconnect", zap.Error(err))
-			if i >= 3 && !sleepOrStop(time.Duration(i-2)*time.Second) {
-				return
-			}
-			continue
-		}
+		// The tunnel is NOT recreated: it runs on the chanSet and survives
+		// transport swaps (extras kept it pumping during the rebuild).
 		c.mu.Unlock()
 
 		go negotiator.MonitorChannels(c.config.Channels.HealthCheck)
@@ -803,6 +859,8 @@ func (c *Client) reconnectEx(closeExtras, refreshRoutes bool, dialPort int) {
 		transport.StartKeepalive(15 * time.Second)
 
 		if closeExtras {
+			// Fresh sessions for every extra port after a full recovery.
+			c.closeExtraConnsLocked()
 			for _, extraPort := range c.config.Client.ExtraPorts {
 				c.connectExtraPort(extraPort)
 			}
@@ -817,6 +875,7 @@ func (c *Client) reconnectEx(closeExtras, refreshRoutes bool, dialPort int) {
 		}
 
 		c.logger.Info("reconnected successfully")
+		c.notify("reconnected")
 		return
 	}
 
@@ -926,11 +985,27 @@ func (c *Client) GetStats() map[string]interface{} {
 	return stats
 }
 
+// IsConnected reports whether ANY transport carries traffic — main or an
+// extra port (the statusbar must not scream DISCONNECTED while SSH extras
+// keep the tunnel alive after the ISP kills TLS). The reconnect monitor
+// watches the main transport directly, so a dead main still triggers
+// recovery even while this returns true.
 func (c *Client) IsConnected() bool {
 	c.mu.RLock()
-	defer c.mu.RUnlock()
+	if c.transport != nil && c.transport.IsConnected() {
+		c.mu.RUnlock()
+		return true
+	}
+	c.mu.RUnlock()
 
-	return c.transport != nil && c.transport.IsConnected()
+	c.extraMu.Lock()
+	defer c.extraMu.Unlock()
+	for _, ec := range c.extraConns {
+		if ec.transport != nil && ec.transport.IsConnected() {
+			return true
+		}
+	}
+	return false
 }
 
 func computePeerAddr(addr string) string {

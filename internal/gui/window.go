@@ -75,19 +75,31 @@ func (a *App) statusUpdater() {
 		for {
 			select {
 			case s := <-a.statusCh:
-				if s.Error == "" {
+				switch {
+				case s.Error != "":
+					msg := s.Error
+					if len(msg) > 90 {
+						msg = msg[:90] + "…"
+					}
+					if a.errStatus != nil {
+						a.errStatus.Text = "ERROR: " + msg
+						a.errStatus.Color = dangerRed
+						a.errStatus.Refresh()
+					}
+					dialog.ShowError(fmt.Errorf("%s", s.Error), a.mainWin)
+				case s.Notice != "":
+					msg := s.Notice
+					if len(msg) > 90 {
+						msg = msg[:90] + "…"
+					}
+					if a.errStatus != nil {
+						a.errStatus.Text = msg
+						a.errStatus.Color = neonCyan
+						a.errStatus.Refresh()
+					}
+				default:
 					continue
 				}
-				msg := s.Error
-				if len(msg) > 90 {
-					msg = msg[:90] + "…"
-				}
-				if a.errStatus != nil {
-					a.errStatus.Text = "ERROR: " + msg
-					a.errStatus.Color = dangerRed
-					a.errStatus.Refresh()
-				}
-				dialog.ShowError(fmt.Errorf("%s", s.Error), a.mainWin)
 			default:
 				break drain
 			}
