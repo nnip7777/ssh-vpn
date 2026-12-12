@@ -364,6 +364,11 @@ func (c *Client) Connect() error {
 	negotiator := sshtransport.NewChannelNegotiator(handshake, c.channelMgr, c.config.Channels.MinWrite, c.logger)
 	negotiator.SetRefreshJitter(c.config.Client.RefreshJitter)
 	negotiator.SetLabel(transport.Label())
+	{
+		ep, isTLS := transport.Endpoint()
+		pr, pw := c.channelPlanFor(ep, isTLS)
+		negotiator.SetChannelPlan(pr, pw)
+	}
 	if err := negotiator.NegotiateChannels(); err != nil {
 		transport.Close()
 		c.mu.Unlock()
@@ -469,6 +474,11 @@ func (c *Client) dialExtra(port int, useTLS bool) (*extraConn, error) {
 	negotiator := sshtransport.NewChannelNegotiator(handshake, extraMgr, c.config.Channels.MinWrite, c.logger)
 	negotiator.SetRefreshJitter(c.config.Client.RefreshJitter)
 	negotiator.SetLabel(transport.Label())
+	{
+		ep, isTLS := transport.Endpoint()
+		pr, pw := c.channelPlanFor(ep, isTLS)
+		negotiator.SetChannelPlan(pr, pw)
+	}
 	if err := negotiator.NegotiateChannels(); err != nil {
 		transport.Close()
 		c.logger.Warn("channel negotiation failed on extra port", zap.Error(err))
@@ -904,6 +914,11 @@ func (c *Client) reconnectEx(closeExtras, refreshRoutes bool, dialPort int) {
 		negotiator := sshtransport.NewChannelNegotiator(handshake, c.channelMgr, c.config.Channels.MinWrite, c.logger)
 		negotiator.SetRefreshJitter(c.config.Client.RefreshJitter)
 		negotiator.SetLabel(transport.Label())
+		{
+			ep, isTLS := transport.Endpoint()
+			pr, pw := c.channelPlanFor(ep, isTLS)
+			negotiator.SetChannelPlan(pr, pw)
+		}
 		if err := negotiator.NegotiateChannels(); err != nil {
 			transport.Close()
 			c.logger.Warn("channel negotiation failed during reconnect", zap.Error(err))
@@ -1039,6 +1054,83 @@ func (c *Client) IsRunning() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.running
+}
+
+// channelPlanFor maps a dialed port to its SINGLE-channel role: the first
+// four ports of each group (plain SSH / TLS) carry a READ channel, the rest
+// a WRITE channel → global budget8R (4+4) + 4W (2+2) over12 connections.
+// One connection = one channel: an ISP cut kills exactly one channel.
+func (c *Client) channelPlanFor(port int, useTLS bool) (reads, writes int) {
+	var group []int
+	if useTLS {
+		group = c.tlsPortList()
+	} else {
+		group = append([]int{c.config.Client.ServerPort}, c.config.Client.ExtraPorts...)
+	}
+	for i, p := range group {
+		if p == port {
+			if i < 4 {
+				return 1, 0
+			}
+			return 0, 1
+		}
+	}
+	return 1, 0 // unknown port → read-only
+}
+
+// TransportStatus is the monitor's stable port list: rows exist as long as
+// the transport object does (a port mid-rebuild shows red instead of
+// vanishing from the list).
+type TransportStatus struct {
+	Label string // "SSH:2223" / "TLS:8443"
+	Alive bool
+	Role  string // "R" or "W" — this port's single channel type
+}
+
+// Transports lists main + every extra connection (deduped by label).
+func (c *Client) Transports() []TransportStatus {
+	c.mu.RLock()
+	var out []TransportStatus
+	if c.transport != nil {
+		port, isTLS := c.transport.Endpoint()
+		_, w := c.channelPlanFor(port, isTLS)
+		role := "R"
+		if w > 0 {
+			role = "W"
+		}
+		out = append(out, TransportStatus{
+			Label: c.transport.Label(), Alive: c.transport.IsConnected(), Role: role,
+		})
+	}
+	c.mu.RUnlock()
+
+	c.extraMu.Lock()
+	extras := append([]*extraConn{}, c.extraConns...)
+	c.extraMu.Unlock()
+	for _, ec := range extras {
+		port, isTLS := ec.transport.Endpoint()
+		_, w := c.channelPlanFor(port, isTLS)
+		role := "R"
+		if w > 0 {
+			role = "W"
+		}
+		st := TransportStatus{
+			Label: ec.transport.Label(), Alive: ec.transport.IsConnected(), Role: role,
+		}
+		merged := false
+		for i := range out {
+			if out[i].Label == st.Label {
+				out[i].Alive = out[i].Alive || st.Alive
+				merged = true
+				break
+			}
+		}
+		if !merged {
+			out = append(out, st)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Label < out[j].Label })
+	return out
 }
 
 // ChannelInfo is the monitor's per-channel view across ALL transports

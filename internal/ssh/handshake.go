@@ -198,6 +198,28 @@ type ChannelNegotiator struct {
 	refreshJitter    float64
 	label            string // owning transport, e.g. "SSH:2223" / "TLS:8443"
 	stopMon          <-chan struct{}
+	// Per-port channel plan: a port carries EITHER read or write channels
+	// (never both) so the global budget is8R (4 ssh + 4 tls) + 4W (2+2).
+	planSet    bool
+	planReads  int
+	planWrites int
+}
+
+// SetChannelPlan makes this connection open EXACTLY reads/writes channels
+// (one type per port). Without it the legacy per-config pool is negotiated.
+// Call before NegotiateChannels.
+func (cn *ChannelNegotiator) SetChannelPlan(reads, writes int) {
+	cn.deathMu.Lock()
+	cn.planSet = true
+	cn.planReads = reads
+	cn.planWrites = writes
+	cn.deathMu.Unlock()
+}
+
+func (cn *ChannelNegotiator) channelPlan() (bool, int, int) {
+	cn.deathMu.Lock()
+	defer cn.deathMu.Unlock()
+	return cn.planSet, cn.planReads, cn.planWrites
 }
 
 // SetMonitorStop makes MonitorChannels exit when ch closes — without this,
@@ -237,6 +259,22 @@ func (cn *ChannelNegotiator) SetRefreshJitter(jitter float64) {
 }
 
 func (cn *ChannelNegotiator) NegotiateChannels() error {
+	if planSet, reads, writes := cn.channelPlan(); planSet {
+		cn.logger.Info("negotiating channels (per-port plan)",
+			zap.Int("reads", reads), zap.Int("writes", writes))
+		for i := 0; i < reads; i++ {
+			if err := cn.createChannel(channel.ChannelRead); err != nil {
+				cn.logger.Warn("failed to create read channel", zap.Error(err))
+			}
+		}
+		for i := 0; i < writes; i++ {
+			if err := cn.createChannel(channel.ChannelWrite); err != nil {
+				cn.logger.Warn("failed to create write channel", zap.Error(err))
+			}
+		}
+		return nil
+	}
+
 	cn.handshake.mu.RLock()
 	minRead := int(cn.handshake.minChannels)
 	cn.handshake.mu.RUnlock()
@@ -326,6 +364,26 @@ func (cn *ChannelNegotiator) MonitorChannels(interval time.Duration) {
 }
 
 func (cn *ChannelNegotiator) checkAndAdjustChannels() {
+	if planSet, reads, writes := cn.channelPlan(); planSet {
+		readCount, writeCount := cn.manager.ChannelCount()
+		if readCount < reads || writeCount < writes {
+			cn.RecordDeath()
+		}
+		for readCount < reads {
+			if err := cn.createChannel(channel.ChannelRead); err != nil {
+				break
+			}
+			readCount++
+		}
+		for writeCount < writes {
+			if err := cn.createChannel(channel.ChannelWrite); err != nil {
+				break
+			}
+			writeCount++
+		}
+		return
+	}
+
 	readCount, writeCount := cn.manager.ChannelCount()
 	stats := cn.manager.GetStats()
 
@@ -445,6 +503,24 @@ func (cn *ChannelNegotiator) ProactiveRefresh(stopCh <-chan struct{}) {
 }
 
 func (cn *ChannelNegotiator) refreshOldestChannel() {
+	if planSet, reads, writes := cn.channelPlan(); planSet {
+		// Top up to the plan only — never grow beyond it.
+		rc, wc := cn.manager.ChannelCount()
+		for rc < reads {
+			if err := cn.createChannel(channel.ChannelRead); err != nil {
+				break
+			}
+			rc++
+		}
+		for wc < writes {
+			if err := cn.createChannel(channel.ChannelWrite); err != nil {
+				break
+			}
+			wc++
+		}
+		return
+	}
+
 	cn.handshake.mu.RLock()
 	maxRead := int(cn.handshake.maxChannels)
 	cn.handshake.mu.RUnlock()

@@ -92,6 +92,22 @@ func (t *Transport) Label() string {
 	return "SSH:" + port
 }
 
+// Endpoint returns the actually dialed port and whether TLS was used —
+// the client maps it to the port's single-channel role (R or W).
+func (t *Transport) Endpoint() (int, bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if t.tlsPort > 0 {
+		return t.tlsPort, true
+	}
+	_, portStr, err := net.SplitHostPort(t.serverAddr)
+	if err != nil {
+		return 0, false
+	}
+	p, _ := strconv.Atoi(portStr)
+	return p, false
+}
+
 // TLSFingerprint returns the sha256-hex fingerprint of the server certificate
 // observed during Connect (set when TOFU-pinning an unknown cert).
 func (t *Transport) TLSFingerprint() string {
