@@ -2,8 +2,8 @@ package gui
 
 import (
 	"fmt"
+	"hash/fnv"
 	"image/color"
-	"sort"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -31,16 +31,20 @@ type monitorUI struct {
 	sparkData     [sparklineLen]float64
 	sparkIdx      int
 	prevStats     map[uint16]channelSnapshot
+	prevErr       map[string]uint64 // per-channel error counters → problem coloring
 }
 
 type channelSnapshot struct {
-	id       uint16
-	chType   string
-	bytesIn  uint64
-	bytesOut uint64
-	pktsIn   uint64
-	pktsOut  uint64
-	errors   uint64
+	id        uint16
+	chType    string
+	label     string // "SSH:2223" / "TLS:8443"
+	createdAt time.Time
+	problem   bool // new errors since last tick → gauge turns red
+	bytesIn   uint64
+	bytesOut  uint64
+	pktsIn    uint64
+	pktsOut   uint64
+	errors    uint64
 }
 
 func (a *App) createMonitorTab() fyne.CanvasObject {
@@ -56,6 +60,7 @@ func (a *App) createMonitorTab() fyne.CanvasObject {
 		throttleLabel: canvas.NewText("THROTTLE: NONE", neonGreen),
 		prevTime:      time.Now(),
 		prevStats:     make(map[uint16]channelSnapshot),
+		prevErr:       make(map[string]uint64),
 	}
 
 	a.monUI = m
@@ -156,38 +161,44 @@ func (a *App) refreshMonitor(m *monitorUI) {
 		a.monChannels.Refresh()
 	}
 
-	chStats, ok := stats["channel_stats"].(map[uint16]channel.Stats)
+	// Per-channel view across ALL transports (plain SSH + TLS).
+	infos := c.ChannelInfo()
 
 	var tIn, tOut uint64
 	var totalErrors, totalRetransmits uint64
 	var snapshots []channelSnapshot
+	nextPrevErr := make(map[string]uint64, len(infos))
 
-	if ok {
-		for id, s := range chStats {
-			tIn += s.BytesRecv
-			tOut += s.BytesSent
-			totalErrors += s.Errors
-			totalRetransmits += s.Retransmits
-			chType := "R"
-			if s.Type == channel.ChannelWrite {
-				chType = "W"
-			}
-			snapshots = append(snapshots, channelSnapshot{
-				id: id, chType: chType,
-				bytesIn: s.BytesRecv, bytesOut: s.BytesSent,
-				pktsIn: s.PacketsRecv, pktsOut: s.PacketsSent,
-				errors: s.Errors,
-			})
+	for _, info := range infos {
+		st := info.Stats
+		tIn += st.BytesRecv
+		tOut += st.BytesSent
+		totalErrors += st.Errors
+		totalRetransmits += st.Retransmits
+		problem := false
+		if prev, had := m.prevErr[info.Key]; had && st.Errors > prev {
+			problem = true // this channel alone is misbehaving
 		}
+		nextPrevErr[info.Key] = st.Errors
+		chType := "R"
+		if info.ChType == channel.ChannelWrite {
+			chType = "W"
+		}
+		snapshots = append(snapshots, channelSnapshot{
+			id: info.ID, chType: chType, label: info.Label,
+			createdAt: info.CreatedAt, problem: problem,
+			bytesIn: st.BytesRecv, bytesOut: st.BytesSent,
+			pktsIn: st.PacketsRecv, pktsOut: st.PacketsSent,
+			errors: st.Errors,
+		})
 	}
+	m.prevErr = nextPrevErr
 
-	sort.Slice(snapshots, func(i, j int) bool {
-		return snapshots[i].id < snapshots[j].id
-	})
-
-	if a.throttle != nil && ok {
-		for id, s := range chStats {
-			events := a.throttle.Analyze(id, s.BytesSent, s.BytesRecv, s.Errors, s.Latency)
+	if a.throttle != nil && len(infos) > 0 {
+		for _, info := range infos {
+			st := info.Stats
+			events := a.throttle.Analyze(channelKeyHash(info.Key),
+				st.BytesSent, st.BytesRecv, st.Errors, st.Latency)
 			for _, e := range events {
 				a.LogWarn("THROTTLE", fmt.Sprintf("CH#%d", e.ChannelID),
 					fmt.Sprintf("[%s] %s (%.0f→%.0f B/s)", e.Level, e.Reason, e.Before, e.After))
@@ -337,10 +348,15 @@ func (a *App) makeChannelCompact(snap channelSnapshot, totalAll uint64, accent c
 		util = float64(snap.bytesIn+snap.bytesOut) / float64(totalAll) * 100
 	}
 
-	bar := widget.NewProgressBar()
-	bar.SetValue(util / 100)
+	// Gauge: accent color normally, RED while this channel has problems
+	// (new errors this tick) — back to accent when the problem goes away.
+	bar := NewColoredBar(util/100, accent)
+	if snap.problem {
+		bar.SetColor(dangerRed)
+	}
 
-	idText := canvas.NewText(fmt.Sprintf("#%02d %s", snap.id, snap.chType), accent)
+	// Port/type label: #02 R · TLS:8443
+	idText := canvas.NewText(fmt.Sprintf("#%02d %s · %s", snap.id, snap.chType, snap.label), accent)
 	idText.TextSize = 10
 	idText.TextStyle = fyne.TextStyle{Bold: true, Monospace: true}
 
@@ -348,15 +364,95 @@ func (a *App) makeChannelCompact(snap channelSnapshot, totalAll uint64, accent c
 	if snap.errors > 0 {
 		errStr = fmt.Sprintf(" E:%d", snap.errors)
 	}
+	uptimeStr := ""
+	if !snap.createdAt.IsZero() {
+		uptimeStr = fmt.Sprintf(" · ⌁%s", fmtDur(time.Since(snap.createdAt)))
+	}
 	trafficText := canvas.NewText(
-		fmt.Sprintf("IN:%s OUT:%s %d/%d%s",
+		fmt.Sprintf("IN:%s OUT:%s %d/%d%s%s",
 			fmtBytes(snap.bytesIn), fmtBytes(snap.bytesOut),
-			snap.pktsIn, snap.pktsOut, errStr),
+			snap.pktsIn, snap.pktsOut, errStr, uptimeStr),
 		textGrey)
-	trafficText.TextSize = 9
+	trafficText.TextSize = 10 // was 9 — one step bigger
 
 	top := container.NewHBox(idText, trafficText)
 	return container.NewVBox(top, bar)
+}
+
+// channelKeyHash maps the unique channel key onto the throttle detector's
+// uint16 id space (channels are keyed by label|type|id now, not plain id).
+func channelKeyHash(key string) uint16 {
+	h := fnv.New32a()
+	h.Write([]byte(key))
+	return uint16(h.Sum32())
+}
+
+// coloredBar is a per-instance colored progress bar (fyne's ProgressBar has
+// no color API) — the monitor paints individual gauges red on problems.
+type coloredBar struct {
+	widget.BaseWidget
+	value    float64
+	barColor color.Color
+}
+
+func NewColoredBar(value float64, c color.Color) *coloredBar {
+	b := &coloredBar{value: value, barColor: c}
+	b.ExtendBaseWidget(b)
+	return b
+}
+
+func (b *coloredBar) SetValue(v float64) {
+	if v < 0 {
+		v = 0
+	}
+	if v > 1 {
+		v = 1
+	}
+	if v == b.value {
+		return
+	}
+	b.value = v
+	b.Refresh()
+}
+
+func (b *coloredBar) SetColor(c color.Color) {
+	if c == b.barColor {
+		return
+	}
+	b.barColor = c
+	b.Refresh()
+}
+
+type coloredBarRenderer struct {
+	bar *coloredBar
+	bg  *canvas.Rectangle
+	fg  *canvas.Rectangle
+}
+
+func (r *coloredBarRenderer) MinSize() fyne.Size { return fyne.NewSize(60, 10) }
+
+func (r *coloredBarRenderer) Layout(size fyne.Size) {
+	r.bg.Resize(size)
+	r.fg.Resize(fyne.NewSize(size.Width*float32(r.bar.value), size.Height))
+}
+
+func (r *coloredBarRenderer) Refresh() {
+	r.fg.FillColor = r.bar.barColor
+	size := r.bar.Size()
+	r.fg.Resize(fyne.NewSize(size.Width*float32(r.bar.value), size.Height))
+	canvas.Refresh(r.bar)
+}
+
+func (r *coloredBarRenderer) Objects() []fyne.CanvasObject {
+	return []fyne.CanvasObject{r.bg, r.fg}
+}
+
+func (r *coloredBarRenderer) Destroy() {}
+
+func (b *coloredBar) CreateRenderer() fyne.WidgetRenderer {
+	bg := canvas.NewRectangle(color.NRGBA{R: 25, G: 28, B: 40, A: 255})
+	fg := canvas.NewRectangle(b.barColor)
+	return &coloredBarRenderer{bar: b, bg: bg, fg: fg}
 }
 
 func fmtDur(d time.Duration) string {

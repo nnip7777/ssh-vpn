@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand"
 	"net"
+	"sort"
 	"sync"
 	"time"
 
@@ -362,6 +363,7 @@ func (c *Client) Connect() error {
 
 	negotiator := sshtransport.NewChannelNegotiator(handshake, c.channelMgr, c.config.Channels.MinWrite, c.logger)
 	negotiator.SetRefreshJitter(c.config.Client.RefreshJitter)
+	negotiator.SetLabel(transport.Label())
 	if err := negotiator.NegotiateChannels(); err != nil {
 		transport.Close()
 		c.mu.Unlock()
@@ -465,6 +467,7 @@ func (c *Client) dialExtra(port int, useTLS bool) (*extraConn, error) {
 
 	negotiator := sshtransport.NewChannelNegotiator(handshake, extraMgr, c.config.Channels.MinWrite, c.logger)
 	negotiator.SetRefreshJitter(c.config.Client.RefreshJitter)
+	negotiator.SetLabel(transport.Label())
 	if err := negotiator.NegotiateChannels(); err != nil {
 		transport.Close()
 		c.logger.Warn("channel negotiation failed on extra port", zap.Error(err))
@@ -898,6 +901,7 @@ func (c *Client) reconnectEx(closeExtras, refreshRoutes bool, dialPort int) {
 
 		negotiator := sshtransport.NewChannelNegotiator(handshake, c.channelMgr, c.config.Channels.MinWrite, c.logger)
 		negotiator.SetRefreshJitter(c.config.Client.RefreshJitter)
+		negotiator.SetLabel(transport.Label())
 		if err := negotiator.NegotiateChannels(); err != nil {
 			transport.Close()
 			c.logger.Warn("channel negotiation failed during reconnect", zap.Error(err))
@@ -1032,6 +1036,53 @@ func (c *Client) IsRunning() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.running
+}
+
+// ChannelInfo is the monitor's per-channel view across ALL transports
+// (plain SSH + TLS): identity, label and lifetime.
+type ChannelInfo struct {
+	Key       string // unique: label|type|id
+	ID        uint16
+	Label     string // "SSH:2223" / "TLS:8443"
+	ChType    channel.ChannelType
+	CreatedAt time.Time
+	Stats     channel.Stats
+}
+
+// ChannelInfo returns a snapshot of every live channel in the Set.
+func (c *Client) ChannelInfo() []ChannelInfo {
+	c.mu.RLock()
+	set := c.chanSet
+	c.mu.RUnlock()
+	if set == nil {
+		return nil
+	}
+	chans := set.AllChannels()
+	out := make([]ChannelInfo, 0, len(chans))
+	for _, ch := range chans {
+		lbl := ch.Label
+		if lbl == "" {
+			lbl = "?"
+		}
+		out = append(out, ChannelInfo{
+			Key:       fmt.Sprintf("%s|%d|%d", lbl, ch.Type, ch.ID),
+			ID:        ch.ID,
+			Label:     lbl,
+			ChType:    ch.Type,
+			CreatedAt: ch.CreatedAt,
+			Stats:     ch.Stats,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Label != out[j].Label {
+			return out[i].Label < out[j].Label
+		}
+		if out[i].ChType != out[j].ChType {
+			return out[i].ChType < out[j].ChType
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
 }
 
 func (c *Client) GetStats() map[string]interface{} {

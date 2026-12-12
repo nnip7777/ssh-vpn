@@ -77,6 +77,21 @@ func (t *Transport) SetTLS(port int, fingerprint string, mimicry bool, sni strin
 	t.mu.Unlock()
 }
 
+// Label identifies this transport for the monitor: "TLS:8443" when the
+// TLS port is set, otherwise "SSH:<dial port>".
+func (t *Transport) Label() string {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if t.tlsPort > 0 {
+		return fmt.Sprintf("TLS:%d", t.tlsPort)
+	}
+	_, port, err := net.SplitHostPort(t.serverAddr)
+	if err != nil {
+		return "SSH"
+	}
+	return "SSH:" + port
+}
+
 // TLSFingerprint returns the sha256-hex fingerprint of the server certificate
 // observed during Connect (set when TOFU-pinning an unknown cert).
 func (t *Transport) TLSFingerprint() string {

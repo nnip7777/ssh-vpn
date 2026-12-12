@@ -196,6 +196,15 @@ type ChannelNegotiator struct {
 	deathWindowStart time.Time
 	refreshInterval  time.Duration
 	refreshJitter    float64
+	label            string // owning transport, e.g. "SSH:2223" / "TLS:8443"
+}
+
+// SetLabel sets the owning-transport label stamped onto every channel this
+// negotiator creates (the monitor shows SSH vs TLS per channel).
+func (cn *ChannelNegotiator) SetLabel(label string) {
+	cn.deathMu.Lock()
+	cn.label = label
+	cn.deathMu.Unlock()
 }
 
 func NewChannelNegotiator(handshake *Handshake, manager *channel.Manager, minWrite int, logger *zap.Logger) *ChannelNegotiator {
@@ -264,6 +273,9 @@ func (cn *ChannelNegotiator) createChannel(channelType channel.ChannelType) erro
 	readCount, writeCount := cn.manager.ChannelCount()
 	id := uint16(readCount + writeCount)
 	vpnChannel := channel.NewChannel(id, channelType, ch, ch, cn.logger)
+	cn.deathMu.Lock()
+	vpnChannel.Label = cn.label
+	cn.deathMu.Unlock()
 	cn.manager.AddChannel(vpnChannel)
 
 	cn.logger.Info("created channel",

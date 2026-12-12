@@ -48,6 +48,11 @@ type Channel struct {
 	State  State
 	Weight float64
 	Stats  Stats
+	// Label identifies the owning transport ("SSH:2223", "TLS:8443") —
+	// shown in the monitor so SSH and TLS channels are distinguishable.
+	Label string
+	// CreatedAt is the channel lifetime start (monitor shows uptime).
+	CreatedAt time.Time
 
 	mu     sync.RWMutex
 	closed bool
@@ -56,13 +61,14 @@ type Channel struct {
 
 func NewChannel(id uint16, channelType ChannelType, reader io.ReadCloser, writer io.WriteCloser, logger *zap.Logger) *Channel {
 	return &Channel{
-		ID:       id,
-		Type:     channelType,
-		Reader:   reader,
-		Writer:   writer,
-		State:    StateIdle,
-		Weight:   1.0,
-		logger:   logger,
+		ID:        id,
+		Type:      channelType,
+		Reader:    reader,
+		Writer:    writer,
+		State:     StateIdle,
+		Weight:    1.0,
+		CreatedAt: time.Now(),
+		logger:    logger,
 		Stats: Stats{
 			LastActivity: time.Now(),
 		},
@@ -165,9 +171,9 @@ func (c *Channel) GetStats() Stats {
 }
 
 type Manager struct {
-	ReadChannels    []*Channel
-	WriteChannels   []*Channel
-	ControlChannel  *Channel
+	ReadChannels   []*Channel
+	WriteChannels  []*Channel
+	ControlChannel *Channel
 
 	readMu    sync.RWMutex
 	writeMu   sync.RWMutex
@@ -313,6 +319,15 @@ func (m *Manager) GetReadChannels() []*Channel {
 
 	result := make([]*Channel, len(m.ReadChannels))
 	copy(result, m.ReadChannels)
+	return result
+}
+
+func (m *Manager) GetWriteChannels() []*Channel {
+	m.writeMu.RLock()
+	defer m.writeMu.RUnlock()
+
+	result := make([]*Channel, len(m.WriteChannels))
+	copy(result, m.WriteChannels)
 	return result
 }
 

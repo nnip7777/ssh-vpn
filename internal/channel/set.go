@@ -129,6 +129,17 @@ func (s *Set) ChannelCount() (int, int) {
 	return read, write
 }
 
+// AllChannels returns every read+write channel of every manager — the
+// monitor's per-channel view across plain SSH and TLS transports.
+func (s *Set) AllChannels() []*Channel {
+	var out []*Channel
+	for _, m := range s.snapshot() {
+		out = append(out, m.GetReadChannels()...)
+		out = append(out, m.GetWriteChannels()...)
+	}
+	return out
+}
+
 // GetStats merges stats of all managers (IDs may collide across managers —
 // used for monitoring aggregates, not identity).
 func (s *Set) GetStats() map[uint16]Stats {
