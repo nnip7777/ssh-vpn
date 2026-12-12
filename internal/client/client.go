@@ -233,10 +233,10 @@ func (c *Client) ReconnectNow() {
 }
 
 // tlsPortList merges the legacy single tls_port with tls_ports (deduped).
-func (c *Client) tlsPortList() []int {
-	if !c.config.Client.TLSEnabled {
-		return nil // Settings → TLS enabled = off: plain SSH only
-	}
+// tlsPortListRaw returns configured TLS ports regardless of the on/off
+// switch — used for ROLE mapping (a lingering TLS conn must still be
+// classified correctly even while TLS is off).
+func (c *Client) tlsPortListRaw() []int {
 	var out []int
 	add := func(p int) {
 		if p <= 0 {
@@ -254,6 +254,14 @@ func (c *Client) tlsPortList() []int {
 		add(p)
 	}
 	return out
+}
+
+// tlsPortList is the gated view: empty when TLS is switched off in Settings.
+func (c *Client) tlsPortList() []int {
+	if !c.config.Client.TLSEnabled {
+		return nil
+	}
+	return c.tlsPortListRaw()
 }
 
 // prepareTLS picks a RANDOM TLS port from the pool for this connection —
@@ -679,7 +687,21 @@ func (c *Client) reconcileDataConns() {
 	for _, p := range c.config.Client.ExtraPorts {
 		ensure(p, false)
 	}
-	for _, p := range c.tlsPortList() {
+	tlsPorts := c.tlsPortList()
+	if len(tlsPorts) == 0 {
+		// TLS switched off in Settings — lingering TLS data conns survive a
+		// gentle reconnect; close them (monitor must not show TLS rows, and
+		// no traffic should go over TLS the user disabled).
+		for _, ec := range extras {
+			if ec.tls {
+				c.logger.Info("TLS disabled — closing TLS data conn",
+					zap.Int("port", ec.port))
+				c.removeExtra(ec)
+			}
+		}
+		return
+	}
+	for _, p := range tlsPorts {
 		if mainTLS && p == mainPort {
 			// Main carries this port's single channel — evict the duplicate.
 			if ec := have[fmt.Sprintf("%d/true", p)]; ec != nil {
@@ -1192,7 +1214,7 @@ func (c *Client) IsRunning() bool {
 func (c *Client) channelPlanFor(port int, useTLS bool) (reads, writes int) {
 	var group []int
 	if useTLS {
-		group = c.tlsPortList()
+		group = c.tlsPortListRaw() // role must be correct even with TLS off
 	} else {
 		group = append([]int{c.config.Client.ServerPort}, c.config.Client.ExtraPorts...)
 	}
