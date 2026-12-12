@@ -53,7 +53,10 @@ func (t *Transport) Connect() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	tcpConn, err := net.Dial("tcp", t.serverAddr)
+	// A2: without a timeout a blackholed route (stale host-route after a
+	// gateway change) blocked each reconnect attempt for the OS connect
+	// timeout (~2 min on Darwin) while the client lock was held.
+	tcpConn, err := net.DialTimeout("tcp", t.serverAddr, 10*time.Second)
 	if err != nil {
 		return fmt.Errorf("failed to dial TCP: %w", err)
 	}
@@ -100,7 +103,12 @@ func (t *Transport) Close() error {
 	defer t.mu.Unlock()
 
 	if t.conn != nil {
-		return t.conn.Close()
+		err := t.conn.Close()
+		// C9: clear the field so IsConnected() is honest after Close —
+		// callers used it as a "should I start" guard and a closed-but-
+		// non-nil conn made a stopped client look connected.
+		t.conn = nil
+		return err
 	}
 	return nil
 }
@@ -129,21 +137,47 @@ func (t *Transport) StartKeepalive(interval time.Duration) {
 				if conn == nil {
 					return
 				}
-				ok, _, err := conn.SendRequest("keepalive@openssh.com", true, nil)
-				if err != nil || !ok {
-					t.logger.Warn("SSH keepalive failed, connection may be dead",
-						zap.Error(err), zap.Bool("reply", ok))
-					t.mu.Lock()
-					if t.conn != nil {
-						t.conn.Close()
-						t.conn = nil
+				// C9: SendRequest waits for the reply with no timeout of its
+				// own — on a blackholed connection it blocked forever and the
+				// conn was never marked dead. Bound the wait to 5s.
+				type kres struct {
+					ok  bool
+					err error
+				}
+				resCh := make(chan kres, 1)
+				go func() {
+					ok, _, err := conn.SendRequest("keepalive@openssh.com", true, nil)
+					resCh <- kres{ok, err}
+				}()
+				select {
+				case res := <-resCh:
+					if res.err != nil || !res.ok {
+						t.logger.Warn("SSH keepalive failed, connection may be dead",
+							zap.Error(res.err), zap.Bool("reply", res.ok))
+						t.dropConn()
+						return
 					}
-					t.mu.Unlock()
+				case <-time.After(5 * time.Second):
+					t.logger.Warn("SSH keepalive reply timeout, dropping connection")
+					t.dropConn()
+					return
+				case <-t.keepaliveStop:
 					return
 				}
 			}
 		}
 	}()
+}
+
+// dropConn closes the live connection and clears it so IsConnected() is
+// honest. Safe to call multiple times.
+func (t *Transport) dropConn() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.conn != nil {
+		t.conn.Close()
+		t.conn = nil
+	}
 }
 
 func (t *Transport) StopKeepalive() {
@@ -336,6 +370,13 @@ func (s *Server) readFromTUN() {
 			serverPutBuf(bufp)
 			if err != io.EOF {
 				s.incStat("tun_errors")
+			}
+			// C12: back off on TUN errors instead of hot-looping (the old
+			// "fd in bad state" flood was hundreds of errors per millisecond).
+			select {
+			case <-s.stopCh:
+				return
+			case <-time.After(100 * time.Millisecond):
 			}
 			continue
 		}

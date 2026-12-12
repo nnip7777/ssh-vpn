@@ -58,7 +58,20 @@ func New(cfg Config, logger *zap.Logger) (*Interface, error) {
 	if ip != nil {
 		ip[3] = 0
 		subnet := fmt.Sprintf("%s/24", ip.String())
-		exec.Command("route", "-n", "add", "-net", subnet, "-interface", name).Run()
+		// Self-heal: a stale subnet route (previous run / foreign tunnel)
+		// makes plain add fail with "File exists" — replace it instead of
+		// silently leaving the old destination owner in place.
+		if out, err := exec.Command("route", "-n", "add", "-net", subnet, "-interface", name).CombinedOutput(); err != nil {
+			logger.Warn("subnet route add failed — trying to replace stale route",
+				zap.String("subnet", subnet), zap.String("output", string(out)))
+			exec.Command("route", "-n", "delete", "-net", subnet).Run()
+			if out2, err2 := exec.Command("route", "-n", "add", "-net", subnet, "-interface", name).CombinedOutput(); err2 != nil {
+				logger.Warn("subnet route add failed after cleanup",
+					zap.String("subnet", subnet), zap.String("output", string(out2)), zap.Error(err2))
+			} else {
+				logger.Info("stale subnet route replaced", zap.String("subnet", subnet))
+			}
+		}
 	}
 
 	logger.Info("TUN interface created",

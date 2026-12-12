@@ -40,6 +40,21 @@ type Client struct {
 	stopCh       chan struct{}
 	refreshStop  chan struct{}
 
+	// tun lifecycle: Stop() closes the interface; Start() recreates it so a
+	// Stop→Start cycle on the same Client works (was broken: dead stopCh +
+	// closed tun reused as-is).
+	tunCfg      tun.Config
+	routeSubnet string
+	tunClosed   bool
+
+	// reconnectMu serializes reconnect attempts WITHOUT holding mu — dials and
+	// sleeps in reconnect must never block Quit/Stop/IsConnected (was a
+	// permanent self-deadlock: reconnect held mu and called Stop()).
+	reconnectMu sync.Mutex
+
+	// extraMu guards extraConns only (appended from Connect/reconnect, read
+	// from Stop) — kept separate so extra-port dials don't hold c.mu.
+	extraMu     sync.Mutex
 	extraConns []*extraConn
 }
 
@@ -109,18 +124,26 @@ func New(cfg *config.Config, logger *zap.Logger) (*Client, error) {
 		routeManager: routeManager,
 		logger:       logger,
 		stopCh:       make(chan struct{}),
+		tunCfg: tun.Config{
+			Name:    cfg.Client.TUNName,
+			Addr:    cfg.Client.TUNAddr,
+			Peer:    computePeerAddr(cfg.Client.TUNAddr),
+			Netmask: cfg.Client.TUNNetmask,
+			MTU:     cfg.Client.MTU,
+		},
+		routeSubnet: routeSubnet,
 	}, nil
 }
 
 func (c *Client) Connect() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 
 	c.logger.Info("connecting to server",
 		zap.String("addr", fmt.Sprintf("%s:%d", c.config.Client.ServerAddr, c.config.Client.ServerPort)))
 
 	sshCfg, err := sshtransport.NewSSHClientConfig(c.sshConfig, c.logger)
 	if err != nil {
+		c.mu.Unlock()
 		return fmt.Errorf("failed to create SSH client config: %w", err)
 	}
 
@@ -131,6 +154,7 @@ func (c *Client) Connect() error {
 	)
 
 	if err := transport.Connect(); err != nil {
+		c.mu.Unlock()
 		return fmt.Errorf("failed to connect: %w", err)
 	}
 
@@ -142,6 +166,7 @@ func (c *Client) Connect() error {
 
 	if err := handshake.DoClientHandshake(); err != nil {
 		transport.Close()
+		c.mu.Unlock()
 		return fmt.Errorf("handshake failed: %w", err)
 	}
 
@@ -150,6 +175,7 @@ func (c *Client) Connect() error {
 	negotiator := sshtransport.NewChannelNegotiator(handshake, c.channelMgr, c.config.Channels.MinWrite, c.logger)
 	if err := negotiator.NegotiateChannels(); err != nil {
 		transport.Close()
+		c.mu.Unlock()
 		return fmt.Errorf("channel negotiation failed: %w", err)
 	}
 
@@ -163,6 +189,10 @@ func (c *Client) Connect() error {
 	go negotiator.ProactiveRefresh(c.refreshStop)
 
 	transport.StartKeepalive(15 * time.Second)
+
+	// Release mu before extra-port dials — connectExtraPort takes mu for its
+	// own stop-check (deadlock under the old defer-unlock).
+	c.mu.Unlock()
 
 	for _, extraPort := range c.config.Client.ExtraPorts {
 		c.connectExtraPort(extraPort)
@@ -225,9 +255,31 @@ func (c *Client) connectExtraPort(port int) {
 		channelMgr:  extraMgr,
 		refreshStop: refreshStop,
 	}
+	// Abort if Stop() won the race while we were dialing — never leak an
+	// extra connection past shutdown.
+	c.mu.Lock()
+	stopped := c.stopChClosedLocked()
+	c.mu.Unlock()
+	if stopped {
+		close(refreshStop)
+		transport.Close()
+		return
+	}
+	c.extraMu.Lock()
 	c.extraConns = append(c.extraConns, ec)
+	c.extraMu.Unlock()
 
 	c.logger.Info("connected to extra port", zap.Int("port", port))
+}
+
+// stopChClosedLocked reports whether stopCh is already closed. c.mu must be held.
+func (c *Client) stopChClosedLocked() bool {
+	select {
+	case <-c.stopCh:
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *Client) Start() error {
@@ -236,6 +288,23 @@ func (c *Client) Start() error {
 
 	if c.running {
 		return fmt.Errorf("client already running")
+	}
+
+	// Recreate state destroyed by a previous Stop() so Stop→Start works.
+	if c.stopChClosedLocked() {
+		c.stopCh = make(chan struct{})
+	}
+	if c.tunClosed {
+		tunIface, err := tun.New(c.tunCfg, c.logger)
+		if err != nil {
+			return fmt.Errorf("failed to recreate TUN interface: %w", err)
+		}
+		c.tunIface = tunIface
+		c.routeManager = tun.NewRouteManager(
+			tunIface.Name(), c.routeSubnet, c.config.Client.ServerAddr, c.logger)
+		c.tunnel = tun.NewTunnel(tunIface, c.channelMgr, c.compressor, c.config.Client.MTU, c.logger)
+		c.tunClosed = false
+		c.logger.Info("TUN interface recreated", zap.String("name", tunIface.Name()))
 	}
 
 	c.running = true
@@ -260,11 +329,28 @@ func (c *Client) monitorConnection() {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 
+	// Wake detection: monotonic clocks pause during system sleep, wall-clock
+	// does not. wall−mono drift > 25s means the Mac slept (or the clock
+	// jumped) — routes/gateway may be stale, force a reconnect (which now
+	// re-runs SaveAndSetup).
+	wallLast := time.Now().UnixNano()
+	monoLast := time.Now()
+
 	for {
 		select {
 		case <-c.stopCh:
 			return
 		case <-ticker.C:
+			now := time.Now()
+			wallGap := time.Duration(now.UnixNano() - wallLast)
+			monoGap := now.Sub(monoLast)
+			wallLast, monoLast = now.UnixNano(), now
+			if drift := wallGap - monoGap; drift > 25*time.Second {
+				c.logger.Warn("system sleep/clock jump detected — refreshing connection",
+					zap.Duration("drift", drift))
+				c.reconnect()
+				continue
+			}
 			c.checkConnection()
 		}
 	}
@@ -287,36 +373,65 @@ func (c *Client) checkConnection() {
 }
 
 func (c *Client) reconnect() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	// Serialize reconnects without holding c.mu — Quit/Stop/IsConnected must
+	// stay responsive while dials/sleeps run (was a permanent self-deadlock:
+	// mu held across attempts and Stop() re-locking it).
+	if !c.reconnectMu.TryLock() {
+		return
+	}
+	defer c.reconnectMu.Unlock()
 
 	c.logger.Warn("connection lost, attempting to reconnect")
 
+	// Capture stopCh generation for abort checks during this attempt cycle.
+	c.mu.Lock()
+	if !c.running {
+		c.mu.Unlock()
+		return
+	}
+	stopCh := c.stopCh
 	if c.tunnel != nil {
 		c.tunnel.Stop()
 	}
-
 	if c.transport != nil {
 		c.transport.Close()
 	}
-
-	for _, ec := range c.extraConns {
-		close(ec.refreshStop)
-		ec.transport.Close()
-	}
-	c.extraConns = nil
-
+	c.closeExtraConnsLocked()
 	c.channelMgr.CloseAll()
+	c.mu.Unlock()
+
+	sleepOrStop := func(d time.Duration) bool {
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-stopCh:
+			return false
+		case <-t.C:
+			return true
+		}
+	}
+	fail := func() {
+		c.logger.Error("failed to reconnect after 5 attempts")
+		c.mu.Lock()
+		if c.running {
+			c.stopLocked()
+		}
+		c.mu.Unlock()
+	}
 
 	for i := 0; i < 5; i++ {
-		c.logger.Info("attempting to reconnect",
-			zap.Int("attempt", i+1))
+		select {
+		case <-stopCh:
+			return // Stop() won the race — nothing left to do
+		default:
+		}
+		c.logger.Info("attempting to reconnect", zap.Int("attempt", i+1))
 
 		sshCfg, err := sshtransport.NewSSHClientConfig(c.sshConfig, c.logger)
 		if err != nil {
 			c.logger.Warn("failed to create SSH config for reconnect", zap.Error(err))
-			if i >= 3 {
-				time.Sleep(time.Duration(i-2) * time.Second)
+			if i >= 3 && !sleepOrStop(time.Duration(i-2)*time.Second) {
+				return
 			}
 			continue
 		}
@@ -329,8 +444,8 @@ func (c *Client) reconnect() {
 
 		if err := transport.Connect(); err != nil {
 			c.logger.Warn("reconnect failed", zap.Error(err))
-			if i >= 3 {
-				time.Sleep(time.Duration(i-2) * time.Second)
+			if i >= 3 && !sleepOrStop(time.Duration(i-2)*time.Second) {
+				return
 			}
 			continue
 		}
@@ -342,8 +457,8 @@ func (c *Client) reconnect() {
 		if err := handshake.DoClientHandshake(); err != nil {
 			transport.Close()
 			c.logger.Warn("handshake failed during reconnect", zap.Error(err))
-			if i >= 3 {
-				time.Sleep(time.Duration(i-2) * time.Second)
+			if i >= 3 && !sleepOrStop(time.Duration(i-2)*time.Second) {
+				return
 			}
 			continue
 		}
@@ -352,52 +467,85 @@ func (c *Client) reconnect() {
 		if err := negotiator.NegotiateChannels(); err != nil {
 			transport.Close()
 			c.logger.Warn("channel negotiation failed during reconnect", zap.Error(err))
-			if i >= 3 {
-				time.Sleep(time.Duration(i-2) * time.Second)
+			if i >= 3 && !sleepOrStop(time.Duration(i-2)*time.Second) {
+				return
 			}
 			continue
 		}
 
-		c.negotiator = negotiator
-
+		// Commit new state under mu (fast — no dials/sleeps here).
+		c.mu.Lock()
+		if !c.running || c.stopChClosedLocked() {
+			c.mu.Unlock()
+			transport.Close()
+			return
+		}
 		if c.refreshStop != nil {
 			close(c.refreshStop)
 		}
 		c.refreshStop = make(chan struct{})
-		go negotiator.MonitorChannels(c.config.Channels.HealthCheck)
-		go negotiator.ProactiveRefresh(c.refreshStop)
-
-		transport.StartKeepalive(15 * time.Second)
-
+		refreshStop := c.refreshStop
+		c.negotiator = negotiator
 		c.transport = transport
 		c.handshake = handshake
+		c.tunnel = tun.NewTunnel(c.tunIface, c.channelMgr, c.compressor, c.config.Client.MTU, c.logger)
+		if err := c.tunnel.Start(); err != nil {
+			c.mu.Unlock()
+			transport.Close()
+			c.logger.Error("failed to restart tunnel after reconnect", zap.Error(err))
+			if i >= 3 && !sleepOrStop(time.Duration(i-2)*time.Second) {
+				return
+			}
+			continue
+		}
+		c.mu.Unlock()
+
+		go negotiator.MonitorChannels(c.config.Channels.HealthCheck)
+		go negotiator.ProactiveRefresh(refreshStop)
+		transport.StartKeepalive(15 * time.Second)
 
 		for _, extraPort := range c.config.Client.ExtraPorts {
 			c.connectExtraPort(extraPort)
 		}
 
-		c.tunnel = tun.NewTunnel(c.tunIface, c.channelMgr, c.compressor, c.config.Client.MTU, c.logger)
-		if err := c.tunnel.Start(); err != nil {
-			c.logger.Error("failed to restart tunnel after reconnect", zap.Error(err))
-			transport.Close()
-			if i >= 3 {
-				time.Sleep(time.Duration(i-2) * time.Second)
+		// Refresh routes outside mu (netstat/route are slow): re-resolves the
+		// host-route gateway — covers DHCP/gateway changes after sleep/roam.
+		if c.routeManager != nil {
+			if err := c.routeManager.SaveAndSetup(); err != nil {
+				c.logger.Warn("route refresh after reconnect failed", zap.Error(err))
 			}
-			continue
 		}
 
 		c.logger.Info("reconnected successfully")
 		return
 	}
 
-	c.logger.Error("failed to reconnect after 5 attempts")
-	c.Stop()
+	fail()
+}
+
+// closeExtraConnsLocked closes all extra-port connections and clears the
+// slice. c.mu must be held.
+func (c *Client) closeExtraConnsLocked() {
+	c.extraMu.Lock()
+	extras := c.extraConns
+	c.extraConns = nil
+	c.extraMu.Unlock()
+	for _, ec := range extras {
+		close(ec.refreshStop)
+		ec.transport.Close()
+	}
 }
 
 func (c *Client) Stop() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.stopLocked()
+}
 
+// stopLocked runs the shutdown sequence. c.mu must be held — reconnect's
+// failure path calls this while already holding the lock (was a self-deadlock
+// when it called the public Stop()).
+func (c *Client) stopLocked() {
 	if !c.running {
 		return
 	}
@@ -410,11 +558,7 @@ func (c *Client) Stop() {
 		c.refreshStop = nil
 	}
 
-	for _, ec := range c.extraConns {
-		close(ec.refreshStop)
-		ec.transport.Close()
-	}
-	c.extraConns = nil
+	c.closeExtraConnsLocked()
 
 	if c.tunnel != nil {
 		c.tunnel.Stop()
@@ -424,15 +568,29 @@ func (c *Client) Stop() {
 		c.transport.Close()
 	}
 
+	c.channelMgr.CloseAll()
+
 	if c.routeManager != nil {
 		c.routeManager.Restore()
 	}
 
-	if c.tunIface != nil {
+	if c.tunIface != nil && !c.tunClosed {
 		c.tunIface.Close()
+		c.tunClosed = true
 	}
 
 	c.logger.Info("client stopped")
+}
+
+// IsRunning reports whether the client is in the started state (as opposed to
+// IsConnected which reflects the transport — do not use IsConnected as a
+// "should I start" guard: a closed transport keeps conn non-nil in some
+// paths and a wedged client would look "not connected" while still holding
+// the TUN and routes).
+func (c *Client) IsRunning() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.running
 }
 
 func (c *Client) GetStats() map[string]interface{} {

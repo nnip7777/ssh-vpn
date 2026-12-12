@@ -110,6 +110,14 @@ func (t *Tunnel) readFromTUN() {
 			if err != io.EOF {
 				t.logger.Error("failed to read from TUN", zap.Error(err))
 			}
+			// C12: a broken TUN used to `continue` immediately — hot loop at
+			// 100% CPU with log spam (same pattern as the server-side "fd in
+			// bad state" flood). Back off, but stay stoppable.
+			select {
+			case <-t.stopCh:
+				return
+			case <-time.After(100 * time.Millisecond):
+			}
 			continue
 		}
 

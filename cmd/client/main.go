@@ -12,6 +12,7 @@ import (
 	"github.com/nnip7777/ssh-vpn/internal/client"
 	"github.com/nnip7777/ssh-vpn/internal/config"
 	"github.com/nnip7777/ssh-vpn/internal/logutil"
+	"github.com/nnip7777/ssh-vpn/internal/singlerun"
 	"github.com/nnip7777/ssh-vpn/internal/version"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -45,6 +46,13 @@ func main() {
 	defer logWriter.Close()
 
 	logger.Info("starting", zap.String("version", version.Short()))
+
+	// Single instance — see singlerun package docs.
+	if release, err := singlerun.Acquire(singlerun.DefaultPath()); err != nil {
+		logger.Fatal("cannot start", zap.Error(err))
+	} else {
+		defer release()
+	}
 
 	cfg, err := config.Load(*configPath)
 	if err != nil {

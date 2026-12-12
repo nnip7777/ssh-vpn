@@ -353,15 +353,126 @@ func (a *App) createHelpTab() fyne.CanvasObject {
 	})
 	docURL, _ := url.Parse("https://github.com/nnip7777/ssh-vpn")
 
-	return container.NewVBox(
+	header := container.NewVBox(
 		widget.NewLabel("SSH VPN Client"),
 		widget.NewSeparator(),
 		widget.NewLabel("Version:"),
 		versionLabel,
 		updateBtn,
 		widget.NewHyperlink("Documentation", docURL),
-		layout.NewSpacer(),
+		widget.NewSeparator(),
 	)
+
+	body := container.NewVBox(
+		helpHeading("ДИАГНОСТИКА · КОРОТКИЙ ТУТОРИАЛ"),
+		helpPara("Связь пропала, «перезапуск не помогает» — действуйте по шагам:"),
+		helpPara("1. Вкладка Log: если 5 попыток reconnect неудачны, клиент сам останавливается — это норма, а не зависание."),
+		helpPara("2. Выполните команды раздела вашего ОС сверху вниз: каждая отвечает на один вопрос («что смотрит»), при проблеме — команда «что чинит»."),
+		helpPara("3. Найден живой чужой процесс или протухшие маршруты → уберите их, затем Connect в трее."),
+		helpPara("4. Всё чисто, а связности нет — смотрите лог клиента, затем сеть/провайдер."),
+		helpPara("Клиент сам: чистит протухшие VPN-маршруты при старте, не запускается второй копией, переподключается сам и после сна машины обновляет маршрут до сервера."),
+		widget.NewSeparator(),
+
+		helpHeading("КОМАНДЫ · КЛИЕНТ macOS"),
+		helpCmd("pgrep -fl ssh-vpn",
+			"жив ли процесс клиента; зомби после зависшего Quit держит utun и маршруты — поэтому «перезапуск» не помогал",
+			"kill -9 $(pgrep ssh-vpn)  # затем снова Connect"),
+		helpCmd("netstat -nr | grep -E '^0/1|^128.0.0.0/1|utun'",
+			"висят ли VPN-маршруты (0/1 + 128.0.0.0/1 = весь трафик в туннель); пусто = чисто",
+			"перезапуск клиента — он сам зачищает такие маршруты при старте"),
+		helpCmd("route -n get <IP-СЕРВЕРА>",
+			"куда уходит трафик к серверу: gateway не из текущей сети (после сна/DHCP) = чёрная дыра, из-за неё «ребут единственный выход»",
+			"sudo route -n delete -host <IP-СЕРВЕРА>  # клиент добавит заново сам"),
+		helpCmd("ifconfig | grep utun",
+			"живы ли utun-интерфейсы (мусор от старых запусков)",
+			"kill -9 старого процесса — интерфейс исчезнет сам"),
+		helpCmd("ping -c 3 1.1.1.1",
+			"базальная связность: идёт ли вообще трафик через туннель",
+			"—"),
+		helpCmd("tail -f log/ssh-vpn-gui_*.log",
+			"журнал: реконнекты, чистка маршрутов («stale VPN route»), причины остановок",
+			"—"),
+		widget.NewSeparator(),
+
+		helpHeading("КОМАНДЫ · КЛИЕНТ Linux"),
+		helpCmd("pgrep -fl ssh-vpn",
+			"жив ли процесс клиента",
+			"kill -9 $(pgrep ssh-vpn)"),
+		helpCmd("ip route | grep -E '0.0.0.0/1|128.0.0.0/1|tun'",
+			"висят ли VPN-маршруты / TUN-интерфейсы",
+			"sudo ip route del 0.0.0.0/1; sudo ip route del 128.0.0.0/1"),
+		helpCmd("ip route get <IP-СЕРВЕРА>",
+			"куда уходит трафик к серверу (не ушёл ли в мёртвый туннель)",
+			"убрать протухший маршрут командой ip route del …"),
+		helpCmd("ip -br addr | grep tun",
+			"жив ли TUN-интерфейс клиента (tun0/tun1)",
+			"—"),
+		helpCmd("ping -c 3 1.1.1.1",
+			"базальная связность через туннель",
+			"—"),
+		helpCmd("tail -f log/ssh-vpn-gui_*.log",
+			"журнал клиента",
+			"—"),
+		widget.NewSeparator(),
+
+		helpHeading("КОМАНДЫ · СЕРВЕР (Linux VPS)"),
+		helpCmd("systemctl status ssh-vpn-server",
+			"жив ли сервис сервера",
+			"sudo systemctl restart ssh-vpn-server"),
+		helpCmd("tail -f /root/ssh-vpn/log/ssh-vpn-server_*.log",
+			"логи сервера: event stats раз в 5 мин (ch_opened/ch_errors/tun_errors/sshd_conns) — агрегаты вместо миллиона строк",
+			"—"),
+		helpCmd("ip link show ssh-vpn0",
+			"TUN-интерфейс сервера; после kill -9 бывает «file descriptor in bad state»",
+			"sudo ip link delete ssh-vpn0 && sudo systemctl restart ssh-vpn-server"),
+		helpCmd("sudo iptables -t nat -L POSTROUTING -n | grep MASQUERADE",
+			"правило NAT для 10.8.0.0/24 — без него клиенты подключены, но не выходят в интернет",
+			"sudo iptables -t nat -A POSTROUTING -s 10.8.0.0/24 -o eth0 -j MASQUERADE"),
+		helpCmd("ss -tlnp | grep 2222",
+			"слушает ли сервер порты (основной 2222 + extra-порты redundancy)",
+			"sudo systemctl restart ssh-vpn-server"),
+		helpCmd("sudo journalctl -u ssh-vpn-server -n 50 --no-pager",
+			"старт/остановки сервиса и падения (сам лог пишется в файл выше)",
+			"—"),
+	)
+
+	scroll := container.NewVScroll(body)
+	scroll.SetMinSize(fyne.NewSize(0, 420))
+	return container.NewBorder(header, nil, nil, nil, scroll)
+}
+
+func helpHeading(text string) fyne.CanvasObject {
+	t := canvas.NewText(text, neonCyan)
+	t.TextSize = 14
+	t.TextStyle = fyne.TextStyle{Bold: true}
+	return t
+}
+
+func helpPara(text string) fyne.CanvasObject {
+	l := widget.NewLabel(text)
+	l.Wrapping = fyne.TextWrapBreak
+	return l
+}
+
+// helpCmd renders one diagnostic command: the command itself (monospace),
+// what it checks, and the fix command (when there is one).
+func helpCmd(cmd, checks, fix string) fyne.CanvasObject {
+	cmdLabel := widget.NewLabel(cmd)
+	cmdLabel.TextStyle = fyne.TextStyle{Monospace: true}
+	cmdLabel.Wrapping = fyne.TextWrapBreak
+
+	checksLabel := widget.NewLabel("смотрит: " + checks)
+	checksLabel.Wrapping = fyne.TextWrapBreak
+
+	objects := []fyne.CanvasObject{cmdLabel, checksLabel}
+	if fix != "" && fix != "—" {
+		fixLabel := widget.NewLabel("чинит:   " + fix)
+		fixLabel.TextStyle = fyne.TextStyle{Monospace: true}
+		fixLabel.Wrapping = fyne.TextWrapBreak
+		objects = append(objects, fixLabel)
+	}
+	objects = append(objects, widget.NewSeparator())
+	return container.NewVBox(objects...)
 }
 
 func parsePort(s string) int {

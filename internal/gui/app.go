@@ -85,8 +85,16 @@ func (a *App) GetStatus() StatusUpdate {
 }
 
 func (a *App) StartClient() {
-	if a.client != nil && a.client.IsConnected() {
+	// Guard by running state, not IsConnected: a wedged/stopped client can
+	// report "not connected" while still holding the TUN and routes —
+	// replacing it without Stop() leaked the old instance (two utuns,
+	// "File exists" on route add → blackhole).
+	if a.client != nil && a.client.IsRunning() {
 		return
+	}
+	if a.client != nil {
+		a.LogInfo("CONNECT", "Client", "Stopping previous client instance...")
+		a.StopClient()
 	}
 
 	a.LogInfo("CONNECT", "Client", "Initializing client connection...")
