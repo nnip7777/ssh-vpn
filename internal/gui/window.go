@@ -371,6 +371,16 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 	tunAddrEntry := widget.NewEntry()
 	tunAddrEntry.SetText(cli.TUNAddr)
 
+	extraPortsEntry := widget.NewEntry()
+	{
+		parts := []string{}
+		for _, p := range cli.ExtraPorts {
+			parts = append(parts, fmt.Sprintf("%d", p))
+		}
+		extraPortsEntry.SetText(strings.Join(parts, ","))
+	}
+	extraPortsEntry.PlaceHolder = "2223,2224,2225"
+
 	autoConnectCheck := widget.NewCheck("Auto-connect on startup", nil)
 	autoConnectCheck.SetChecked(cli.AutoConnect)
 
@@ -446,6 +456,19 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 			dialog.ShowError(fmt.Errorf("invalid refresh_jitter (0..0.9): %q", refreshJitterEntry.Text), a.mainWin)
 			return
 		}
+		var extraPorts []int
+		for _, part := range strings.Split(extraPortsEntry.Text, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			ep, err := strconv.Atoi(part)
+			if err != nil || ep <= 0 || ep > 65535 || ep == port {
+				dialog.ShowError(fmt.Errorf("invalid extra_ports entry: %q", part), a.mainWin)
+				return
+			}
+			extraPorts = append(extraPorts, ep)
+		}
 		var tlsPorts []int
 		for _, part := range strings.Split(tlsPortsEntry.Text, ",") {
 			part = strings.TrimSpace(part)
@@ -465,6 +488,7 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 		if old.TLSPort > 0 {
 			oldTLSPorts = fmt.Sprintf("%d,%s", old.TLSPort, oldTLSPorts)
 		}
+		oldExtraPorts := fmt.Sprint(old.ExtraPorts)
 		a.config.Client.ServerAddr = serverEntry.Text
 		a.config.Client.ServerPort = port
 		a.config.Client.Username = usernameEntry.Text
@@ -472,6 +496,7 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 		a.config.Client.TUNName = tunNameEntry.Text
 		a.config.Client.TUNAddr = tunAddrEntry.Text
 		a.config.Client.AutoConnect = autoConnectCheck.Checked
+		a.config.Client.ExtraPorts = extraPorts
 		a.config.Client.LockPath = lockEntry.Text
 		a.config.Client.RotateMinutes = rotMin
 		a.config.Client.RotateJitter = rotJit
@@ -500,6 +525,7 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 			old.Password != a.config.Client.Password ||
 			old.PrivateKeyPath != a.config.Client.PrivateKeyPath ||
 			oldTLSPorts != newTLSPorts ||
+			oldExtraPorts != fmt.Sprint(a.config.Client.ExtraPorts) ||
 			old.TLSFingerprint != a.config.Client.TLSFingerprint ||
 			old.TLSMimicry != a.config.Client.TLSMimicry ||
 			old.TLSSNI != a.config.Client.TLSSNI
@@ -514,26 +540,48 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 	})
 	saveBtn.Importance = widget.HighImportance
 
-	form := widget.NewForm(
+	// Three sections in a scroll — the old single form was clipped by the
+	// window edge (everything below TUN Address was invisible).
+	sshForm := widget.NewForm(
 		widget.NewFormItem("Server", serverEntry),
-		widget.NewFormItem("Port", portEntry),
+		widget.NewFormItem("SSH port", portEntry),
+		widget.NewFormItem("Extra SSH ports", extraPortsEntry),
 		widget.NewFormItem("Username", usernameEntry),
 		widget.NewFormItem("Password", passwordEntry),
 		widget.NewFormItem("TUN Name", tunNameEntry),
 		widget.NewFormItem("TUN Address", tunAddrEntry),
 		widget.NewFormItem("Lock path", lockEntry),
+		widget.NewFormItem("Auto-connect", autoConnectCheck),
+	)
+	optForm := widget.NewForm(
 		widget.NewFormItem("Rotate min", rotMinEntry),
 		widget.NewFormItem("Rotate jitter", rotJitterEntry),
 		widget.NewFormItem("Rand port", rotRandCheck),
 		widget.NewFormItem("KA jitter", kaJitterEntry),
 		widget.NewFormItem("Refresh jitter", refreshJitterEntry),
+	)
+	tlsForm := widget.NewForm(
 		widget.NewFormItem("TLS ports", tlsPortsEntry),
 		widget.NewFormItem("TLS fingerprint", tlsFPEmtry),
 		widget.NewFormItem("TLS mimicry", tlsMimicryCheck),
 		widget.NewFormItem("TLS SNI", tlsSNIEntry),
 	)
 
-	return container.NewBorder(nil, autoConnectCheck, nil, saveBtn, form)
+	body := container.NewVBox(
+		helpHeading("SSH / ПОДКЛЮЧЕНИЕ"),
+		sshForm,
+		widget.NewSeparator(),
+		helpHeading("РОТАЦИЯ И ОБФУСКАЦИЯ"),
+		optForm,
+		widget.NewSeparator(),
+		helpHeading("TLS (SSH-over-TLS)"),
+		tlsForm,
+		widget.NewSeparator(),
+	)
+	scroll := container.NewVScroll(body)
+	scroll.SetMinSize(fyne.NewSize(560, 380))
+
+	return container.NewBorder(nil, nil, nil, saveBtn, scroll)
 }
 
 func (a *App) createHelpTab() fyne.CanvasObject {
