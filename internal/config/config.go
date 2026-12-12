@@ -40,6 +40,10 @@ type ClientConfig struct {
 	TUNNetmask     string        `yaml:"tun_netmask"`
 	MTU            int           `yaml:"mtu"`
 	AutoConnect    bool          `yaml:"auto_connect"`
+	// LockPath is the single-instance lock file. Read at startup; empty =
+	// per-user default (note: under sudo HOME=/var/root, so the default
+	// lands in root's profile — set an explicit path to pin it).
+	LockPath string `yaml:"lock_path"`
 }
 
 type ChannelsConfig struct {

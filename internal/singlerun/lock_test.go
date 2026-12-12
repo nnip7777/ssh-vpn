@@ -1,6 +1,7 @@
 package singlerun
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -29,4 +30,19 @@ func TestAcquireExclusive(t *testing.T) {
 		t.Fatalf("re-acquire after release: %v", err)
 	}
 	release2()
+}
+
+func TestResolve(t *testing.T) {
+	if Resolve("") == "" {
+		t.Fatal("empty config must fall back to default path")
+	}
+	if got := Resolve("  /tmp/x.lock  "); got != "/tmp/x.lock" {
+		t.Fatalf("trim: got %q", got)
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		want := filepath.Join(home, "a.lock")
+		if got := Resolve("~/a.lock"); got != want {
+			t.Fatalf("tilde: got %q want %q", got, want)
+		}
+	}
 }

@@ -47,17 +47,20 @@ func main() {
 
 	logger.Info("starting", zap.String("version", version.Short()))
 
-	// Single instance — see singlerun package docs.
-	if release, err := singlerun.Acquire(singlerun.DefaultPath()); err != nil {
-		logger.Fatal("cannot start", zap.Error(err))
-	} else {
-		defer release()
-	}
-
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		logger.Fatal("failed to load config", zap.Error(err))
 	}
+
+	// Single instance — path from client.yaml lock_path (read at startup),
+	// empty = per-user default. See singlerun package docs.
+	lockPath := singlerun.Resolve(cfg.Client.LockPath)
+	if release, err := singlerun.Acquire(lockPath); err != nil {
+		logger.Fatal("cannot start", zap.Error(err))
+	} else {
+		defer release()
+	}
+	logger.Info("single-instance lock", zap.String("path", lockPath))
 
 	c, err := client.New(cfg, logger)
 	if err != nil {

@@ -31,19 +31,23 @@ func main() {
 
 	logger.Info("starting", zap.String("version", version.Short()))
 
-	// Single instance: a second client would fight over utun/routes and its
-	// `route add` would fail with "File exists" (traffic blackholes into the
-	// first instance's tunnel — looks like "only a reboot helps").
-	if release, err := singlerun.Acquire(singlerun.DefaultPath()); err != nil {
-		logger.Fatal("cannot start", zap.Error(err))
-	} else {
-		defer release()
-	}
-
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		logger.Fatal("failed to load config", zap.Error(err))
 	}
+
+	// Single instance: a second client would fight over utun/routes and its
+	// `route add` would fail with "File exists" (traffic blackholes into the
+	// first instance's tunnel — looks like "only a reboot helps").
+	// Path comes from client.yaml lock_path (read at startup); empty =
+	// per-user default (under sudo that is root's profile).
+	lockPath := singlerun.Resolve(cfg.Client.LockPath)
+	if release, err := singlerun.Acquire(lockPath); err != nil {
+		logger.Fatal("cannot start", zap.Error(err))
+	} else {
+		defer release()
+	}
+	logger.Info("single-instance lock", zap.String("path", lockPath))
 
 	a := gui.New(cfg, logger)
 

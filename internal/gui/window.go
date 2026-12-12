@@ -12,6 +12,7 @@ import (
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/widget"
+	"github.com/nnip7777/ssh-vpn/internal/singlerun"
 )
 
 func (a *App) setupUI() {
@@ -322,6 +323,12 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 	autoConnectCheck := widget.NewCheck("Auto-connect on startup", nil)
 	autoConnectCheck.SetChecked(a.config.Client.AutoConnect)
 
+	// Single-instance lock path — resolved at startup from client.yaml
+	// lock_path (empty = per-user default; under sudo that is root's profile).
+	lockInfo := widget.NewLabel("Lock file (client.yaml lock_path): " +
+		singlerun.Resolve(a.config.Client.LockPath))
+	lockInfo.Wrapping = fyne.TextWrapBreak
+
 	saveBtn := widget.NewButton("Save", func() {
 		a.config.Client.ServerAddr = serverEntry.Text
 		a.config.Client.ServerPort = parsePort(portEntry.Text)
@@ -343,7 +350,8 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 		widget.NewFormItem("TUN Address", tunAddrEntry),
 	)
 
-	return container.NewBorder(nil, autoConnectCheck, nil, saveBtn, form)
+	return container.NewBorder(nil,
+		container.NewVBox(lockInfo, autoConnectCheck), nil, saveBtn, form)
 }
 
 func (a *App) createHelpTab() fyne.CanvasObject {
