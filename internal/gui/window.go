@@ -5,6 +5,7 @@ import (
 	"image/color"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/nnip7777/ssh-vpn/internal/config"
@@ -393,8 +394,20 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 	refreshJitterEntry := widget.NewEntry()
 	refreshJitterEntry.SetText(fmt.Sprintf("%.2f", cli.RefreshJitter))
 
-	tlsPortEntry := widget.NewEntry()
-	tlsPortEntry.SetText(fmt.Sprintf("%d", cli.TLSPort))
+	tlsPortsEntry := widget.NewEntry()
+	{
+		ports := []int{}
+		if cli.TLSPort > 0 {
+			ports = append(ports, cli.TLSPort)
+		}
+		ports = append(ports, cli.TLSPorts...)
+		parts := []string{}
+		for _, p := range ports {
+			parts = append(parts, fmt.Sprintf("%d", p))
+		}
+		tlsPortsEntry.SetText(strings.Join(parts, ","))
+	}
+	tlsPortsEntry.PlaceHolder = "8443,9443,10443 (0/пусто = off)"
 
 	tlsFPEmtry := widget.NewEntry()
 	tlsFPEmtry.SetText(cli.TLSFingerprint)
@@ -433,13 +446,25 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 			dialog.ShowError(fmt.Errorf("invalid refresh_jitter (0..0.9): %q", refreshJitterEntry.Text), a.mainWin)
 			return
 		}
-		tlsPort, err := strconv.Atoi(tlsPortEntry.Text)
-		if err != nil || tlsPort < 0 || tlsPort > 65535 {
-			dialog.ShowError(fmt.Errorf("invalid tls_port (0=off): %q", tlsPortEntry.Text), a.mainWin)
-			return
+		var tlsPorts []int
+		for _, part := range strings.Split(tlsPortsEntry.Text, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			tp, err := strconv.Atoi(part)
+			if err != nil || tp <= 0 || tp > 65535 {
+				dialog.ShowError(fmt.Errorf("invalid tls_ports entry: %q", part), a.mainWin)
+				return
+			}
+			tlsPorts = append(tlsPorts, tp)
 		}
 
 		old := a.config.Client
+		oldTLSPorts := fmt.Sprint(old.TLSPorts)
+		if old.TLSPort > 0 {
+			oldTLSPorts = fmt.Sprintf("%d,%s", old.TLSPort, oldTLSPorts)
+		}
 		a.config.Client.ServerAddr = serverEntry.Text
 		a.config.Client.ServerPort = port
 		a.config.Client.Username = usernameEntry.Text
@@ -453,7 +478,8 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 		a.config.Client.RotateRandomPort = rotRandCheck.Checked
 		a.config.Client.KeepaliveJitter = kaJit
 		a.config.Client.RefreshJitter = refJit
-		a.config.Client.TLSPort = tlsPort
+		a.config.Client.TLSPort = 0 // normalized into tls_ports
+		a.config.Client.TLSPorts = tlsPorts
 		a.config.Client.TLSFingerprint = tlsFPEmtry.Text
 		a.config.Client.TLSMimicry = tlsMimicryCheck.Checked
 		a.config.Client.TLSSNI = tlsSNIEntry.Text
@@ -467,12 +493,13 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 
 		// Apply connection-affecting changes without restarting the app:
 		// rebuild transports with the new settings.
+		newTLSPorts := fmt.Sprint(a.config.Client.TLSPorts)
 		connChanged := old.ServerAddr != a.config.Client.ServerAddr ||
 			old.ServerPort != a.config.Client.ServerPort ||
 			old.Username != a.config.Client.Username ||
 			old.Password != a.config.Client.Password ||
 			old.PrivateKeyPath != a.config.Client.PrivateKeyPath ||
-			old.TLSPort != a.config.Client.TLSPort ||
+			oldTLSPorts != newTLSPorts ||
 			old.TLSFingerprint != a.config.Client.TLSFingerprint ||
 			old.TLSMimicry != a.config.Client.TLSMimicry ||
 			old.TLSSNI != a.config.Client.TLSSNI
@@ -500,7 +527,7 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 		widget.NewFormItem("Rand port", rotRandCheck),
 		widget.NewFormItem("KA jitter", kaJitterEntry),
 		widget.NewFormItem("Refresh jitter", refreshJitterEntry),
-		widget.NewFormItem("TLS port", tlsPortEntry),
+		widget.NewFormItem("TLS ports", tlsPortsEntry),
 		widget.NewFormItem("TLS fingerprint", tlsFPEmtry),
 		widget.NewFormItem("TLS mimicry", tlsMimicryCheck),
 		widget.NewFormItem("TLS SNI", tlsSNIEntry),

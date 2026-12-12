@@ -29,9 +29,10 @@ type ServerConfig struct {
 	// TLS listener (F): >0 enables SSH-over-TLS on this port. Can be added
 	// to a RUNNING server via server.yaml (mtime watcher) — no restart.
 	// Cert/key files are auto-generated on first enable when missing.
-	TLSPort int    `yaml:"tls_port"`
-	TLSCert string `yaml:"tls_cert"`
-	TLSKey  string `yaml:"tls_key"`
+	TLSPort  int    `yaml:"tls_port"`   // legacy single port
+	TLSPorts []int  `yaml:"tls_ports"`  // several TLS ports (all listened at once)
+	TLSCert  string `yaml:"tls_cert"`
+	TLSKey   string `yaml:"tls_key"`
 }
 
 type ClientConfig struct {
@@ -70,7 +71,8 @@ type ClientConfig struct {
 	// TLSPort >0: dial the server over TLS on this port (0 = plain SSH).
 	// TLSFingerprint (sha256 hex of the server cert) is TOFU-pinned on the
 	// first connect and then verified.
-	TLSPort        int    `yaml:"tls_port"`
+	TLSPort        int    `yaml:"tls_port"` // legacy single port
+	TLSPorts       []int  `yaml:"tls_ports"`
 	TLSFingerprint string `yaml:"tls_fingerprint"`
 	// TLSMimicry (F2): ClientHello shaped like Chrome via utls + ServerName
 	// = a whitelisted popular domain (TLSSNI) — DPI sees "ordinary browser

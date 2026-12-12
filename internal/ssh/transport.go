@@ -10,6 +10,7 @@ import (
 	"io"
 	"math/rand"
 	"net"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -370,11 +371,11 @@ type Server struct {
 	stats          EventStats
 	statsMu        sync.Mutex
 	vpnUsers       map[string]bool
-	// F: optional SSH-over-TLS listener, enable/disable at runtime (hot
-	// reload of server.yaml — no server restart).
-	tlsMu   sync.Mutex
-	tlsLn   net.Listener
-	tlsPort int
+	// F: optional SSH-over-TLS listeners (several ports), enabled/disabled
+	// at runtime (hot reload of server.yaml — no server restart).
+	tlsMu        sync.Mutex
+	tlsListeners map[int]net.Listener
+	tlsPorts     []int
 }
 
 type ClientSession struct {
@@ -425,47 +426,64 @@ func (s *Server) AddListener(addr string) error {
 	return nil
 }
 
-// EnableTLS starts (or replaces) the SSH-over-TLS listener on addr.
-func (s *Server) EnableTLS(addr string, tlsCfg *tls.Config) error {
-	ln, err := tls.Listen("tcp", addr, tlsCfg)
-	if err != nil {
-		return fmt.Errorf("tls listen %s: %w", addr, err)
-	}
-	_, portStr, _ := net.SplitHostPort(addr)
-	var port int
-	fmt.Sscanf(portStr, "%d", &port)
-
+// SyncTLS reconciles the set of SSH-over-TLS listeners with ports (nil/empty
+// disables all) — add/remove个别 ports without restarting the server.
+func (s *Server) SyncTLS(host string, ports []int, tlsCfg *tls.Config) error {
 	s.tlsMu.Lock()
-	old := s.tlsLn
-	s.tlsLn = ln
-	s.tlsPort = port
-	s.tlsMu.Unlock()
-	if old != nil {
-		old.Close()
+	defer s.tlsMu.Unlock()
+	if s.tlsListeners == nil {
+		s.tlsListeners = map[int]net.Listener{}
 	}
-	go s.acceptLoop(ln)
-	s.logger.Info("TLS listener enabled", zap.String("addr", addr))
+
+	want := map[int]bool{}
+	for _, p := range ports {
+		if p > 0 && p < 65536 {
+			want[p] = true
+		}
+	}
+
+	// close removed ports
+	for p, ln := range s.tlsListeners {
+		if !want[p] {
+			ln.Close()
+			delete(s.tlsListeners, p)
+			s.logger.Info("TLS listener disabled", zap.Int("port", p))
+		}
+	}
+
+	// start missing ports
+	for p := range want {
+		if _, ok := s.tlsListeners[p]; ok {
+			continue
+		}
+		if tlsCfg == nil {
+			return fmt.Errorf("tls config required for port %d", p)
+		}
+		addr := net.JoinHostPort(host, strconv.Itoa(p))
+		ln, err := tls.Listen("tcp", addr, tlsCfg)
+		if err != nil {
+			return fmt.Errorf("tls listen %s: %w", addr, err)
+		}
+		s.tlsListeners[p] = ln
+		go s.acceptLoop(ln)
+		s.logger.Info("TLS listener enabled", zap.String("addr", addr))
+	}
+
+	s.tlsPorts = s.tlsPorts[:0]
+	for p := range want {
+		s.tlsPorts = append(s.tlsPorts, p)
+	}
+	sort.Ints(s.tlsPorts)
 	return nil
 }
 
-// DisableTLS stops the SSH-over-TLS listener if running.
-func (s *Server) DisableTLS() {
-	s.tlsMu.Lock()
-	ln := s.tlsLn
-	s.tlsLn = nil
-	s.tlsPort = 0
-	s.tlsMu.Unlock()
-	if ln != nil {
-		ln.Close()
-		s.logger.Info("TLS listener disabled")
-	}
-}
-
-// TLSPort returns the active TLS port (0 = disabled).
-func (s *Server) TLSPort() int {
+// TLSPorts returns the active TLS ports (sorted; empty = disabled).
+func (s *Server) TLSPorts() []int {
 	s.tlsMu.Lock()
 	defer s.tlsMu.Unlock()
-	return s.tlsPort
+	out := make([]int, len(s.tlsPorts))
+	copy(out, s.tlsPorts)
+	return out
 }
 
 func (s *Server) Start() {
@@ -739,12 +757,15 @@ func (s *Server) handleConnection(netConn net.Conn) {
 					req.Reply(true, nil)
 				}
 			case "query-tls-port":
-				// F negotiation: tell the client which TLS port we offer
-				// (empty reply = TLS disabled on this server).
+				// F negotiation: reply with ALL offered TLS ports (2 bytes
+				// each; empty = TLS disabled on this server).
 				if req.WantReply {
-					if port := s.TLSPort(); port > 0 {
-						buf := make([]byte, 2)
-						binary.BigEndian.PutUint16(buf, uint16(port))
+					ports := s.TLSPorts()
+					if len(ports) > 0 {
+						buf := make([]byte, 2*len(ports))
+						for i, p := range ports {
+							binary.BigEndian.PutUint16(buf[2*i:], uint16(p))
+						}
 						req.Reply(true, buf)
 					} else {
 						req.Reply(false, nil)
@@ -865,7 +886,7 @@ func (s *Server) handleChannelData(client *ClientSession, channelID uint16, ch s
 
 func (s *Server) Close() error {
 	s.Stop()
-	s.DisableTLS()
+	s.SyncTLS("", nil, nil)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()

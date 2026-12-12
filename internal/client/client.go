@@ -23,6 +23,7 @@ type extraConn struct {
 	channelMgr  *channel.Manager
 	refreshStop chan struct{}
 	port        int
+	tls         bool // dialed over TLS (data-plane connection)
 }
 
 type Client struct {
@@ -63,7 +64,7 @@ type Client struct {
 	// Planned-rotation bookkeeping (guarded by mu): one main loop and one
 	// loop per extra port per client generation — reset on Stop.
 	rotMainStarted bool
-	rotExtras      map[int]bool
+	rotExtras      map[string]bool
 
 	// chanSet aggregates main + extra-port (+ TLS) channel managers so ALL
 	// transports carry tunnel traffic (Provider for balancer/tunnel).
@@ -227,12 +228,37 @@ func (c *Client) ReconnectNow() {
 	c.reconnect()
 }
 
-// prepareTLS configures the transport for SSH-over-TLS before dialing (F).
-func (c *Client) prepareTLS(transport *sshtransport.Transport) {
-	if tp := c.config.Client.TLSPort; tp > 0 {
-		transport.SetTLS(tp, c.config.Client.TLSFingerprint,
-			c.config.Client.TLSMimicry, c.config.Client.TLSSNI)
+// tlsPortList merges the legacy single tls_port with tls_ports (deduped).
+func (c *Client) tlsPortList() []int {
+	var out []int
+	add := func(p int) {
+		if p <= 0 {
+			return
+		}
+		for _, x := range out {
+			if x == p {
+				return
+			}
+		}
+		out = append(out, p)
 	}
+	add(c.config.Client.TLSPort)
+	for _, p := range c.config.Client.TLSPorts {
+		add(p)
+	}
+	return out
+}
+
+// prepareTLS picks a RANDOM TLS port from the pool for this connection —
+// successive (re)connects wander across 8443/9443/10443 ("разнобой").
+func (c *Client) prepareTLS(transport *sshtransport.Transport) {
+	list := c.tlsPortList()
+	if len(list) == 0 {
+		return
+	}
+	p := list[rand.Intn(len(list))]
+	transport.SetTLS(p, c.config.Client.TLSFingerprint,
+		c.config.Client.TLSMimicry, c.config.Client.TLSSNI)
 }
 
 // negotiateTLS runs after the SSH transport is up: pins a TOFU certificate
@@ -254,22 +280,35 @@ func (c *Client) negotiateTLS(transport *sshtransport.Transport) {
 	if err != nil || !ok || len(resp) < 2 {
 		return // old server / TLS disabled there
 	}
-	offered := int(binary.BigEndian.Uint16(resp))
-	if offered <= 0 {
+	var offered []int
+	for i := 0; i+2 <= len(resp); i += 2 {
+		offered = append(offered, int(binary.BigEndian.Uint16(resp[i:i+2])))
+	}
+	if len(offered) == 0 {
 		return
 	}
-	switch {
-	case c.config.Client.TLSPort == 0:
-		c.config.Client.TLSPort = offered
-		c.logger.Info("server offers SSH-over-TLS — adopting tls_port",
-			zap.Int("port", offered))
+	if len(c.tlsPortList()) == 0 {
+		c.config.Client.TLSPorts = offered
+		c.logger.Info("server offers SSH-over-TLS — adopting tls_ports",
+			zap.Ints("ports", offered))
 		c.persistConfig()
-	case c.config.Client.TLSPort != offered:
-		c.logger.Warn("server TLS port differs from configured tls_port",
-			zap.Int("configured", c.config.Client.TLSPort), zap.Int("offered", offered))
-	default:
-		c.logger.Info("SSH-over-TLS agreed with server", zap.Int("port", offered))
+		return
 	}
+	have := c.tlsPortList()
+	for _, p := range offered {
+		found := false
+		for _, h := range have {
+			if h == p {
+				found = true
+				break
+			}
+		}
+		if !found {
+			c.logger.Warn("server offers extra TLS port not configured",
+				zap.Int("port", p))
+		}
+	}
+	c.logger.Info("SSH-over-TLS agreed with server", zap.Ints("ports", have))
 }
 
 func (c *Client) Connect() error {
@@ -294,7 +333,7 @@ func (c *Client) Connect() error {
 	c.prepareTLS(transport)
 
 	err = transport.Connect()
-	if err != nil && c.config.Client.TLSPort > 0 {
+	if err != nil && len(c.tlsPortList()) > 0 {
 		// Initial TLS dial failed — try plain SSH before giving up.
 		transport = sshtransport.NewTransport(
 			fmt.Sprintf("%s:%d", c.config.Client.ServerAddr, c.config.Client.ServerPort),
@@ -366,16 +405,23 @@ func (c *Client) Connect() error {
 	for _, extraPort := range c.config.Client.ExtraPorts {
 		c.connectExtraPort(extraPort)
 	}
+	// Data-plane TLS connections: one per TLS port — all channels (plain
+	// SSH + TLS) share the Set, balancing traffic across everything.
+	for _, tp := range c.tlsPortList() {
+		c.connectTLSDataPort(tp)
+	}
 
 	c.logger.Info("connected to server")
 	return nil
 }
 
-// dialExtra builds a fully negotiated extra-port connection (no side effects
-// on client state). Used by the initial connect and by planned rotation.
-func (c *Client) dialExtra(port int) (*extraConn, error) {
+// dialExtra builds a fully negotiated extra connection (no side effects on
+// client state). useTLS dials the given port over TLS (data-plane TLS
+// connections pool with plain SSH in the chanSet).
+func (c *Client) dialExtra(port int, useTLS bool) (*extraConn, error) {
 	addr := fmt.Sprintf("%s:%d", c.config.Client.ServerAddr, port)
-	c.logger.Info("connecting to extra port", zap.String("addr", addr))
+	c.logger.Info("connecting to extra port",
+		zap.String("addr", addr), zap.Bool("tls", useTLS))
 
 	sshCfg, err := sshtransport.NewSSHClientConfig(c.sshConfig, c.logger)
 	if err != nil {
@@ -384,9 +430,19 @@ func (c *Client) dialExtra(port int) (*extraConn, error) {
 	}
 
 	transport := sshtransport.NewTransport(addr, sshCfg, c.logger)
+	if useTLS {
+		transport.SetTLS(port, c.config.Client.TLSFingerprint,
+			c.config.Client.TLSMimicry, c.config.Client.TLSSNI)
+	}
 	if err := transport.Connect(); err != nil {
 		c.logger.Warn("failed to connect to extra port", zap.Error(err))
 		return nil, err
+	}
+	if useTLS && c.config.Client.TLSFingerprint == "" {
+		if fp := transport.TLSFingerprint(); fp != "" {
+			c.config.Client.TLSFingerprint = fp
+			c.persistConfig()
+		}
 	}
 
 	handshake := sshtransport.NewClientHandshake(transport.GetConnection(), c.logger)
@@ -428,11 +484,23 @@ func (c *Client) dialExtra(port int) (*extraConn, error) {
 		channelMgr:  extraMgr,
 		refreshStop: refreshStop,
 		port:        port,
+		tls:         useTLS,
 	}, nil
 }
 
 func (c *Client) connectExtraPort(port int) {
-	ec, err := c.dialExtra(port)
+	c.connectOneExtra(port, false)
+}
+
+// connectTLSDataPort opens a data-plane SSH-over-TLS connection on a TLS
+// port — its channels join the same Set, so load balancing spans ALL
+// plain SSH and TLS transports.
+func (c *Client) connectTLSDataPort(port int) {
+	c.connectOneExtra(port, true)
+}
+
+func (c *Client) connectOneExtra(port int, useTLS bool) {
+	ec, err := c.dialExtra(port, useTLS)
 	if err != nil {
 		return // dialExtra already logged
 	}
@@ -450,19 +518,21 @@ func (c *Client) connectExtraPort(port int) {
 	c.extraConns = append(c.extraConns, ec)
 	c.extraMu.Unlock()
 	c.chanSet.Add(ec.channelMgr)
-	c.logger.Info("connected to extra port", zap.Int("port", port))
+	c.logger.Info("connected to extra port",
+		zap.Int("port", port), zap.Bool("tls", useTLS))
 
 	// Planned rotation for this port (once per client generation).
 	if mins := c.config.Client.RotateMinutes; mins > 0 {
+		key := fmt.Sprintf("%d:tls=%v", port, useTLS)
 		c.mu.Lock()
 		if c.rotExtras == nil {
-			c.rotExtras = map[int]bool{}
+			c.rotExtras = map[string]bool{}
 		}
-		spawn := !c.rotExtras[port]
-		c.rotExtras[port] = true
+		spawn := !c.rotExtras[key]
+		c.rotExtras[key] = true
 		c.mu.Unlock()
 		if spawn {
-			go c.rotateLoopExtra(port,
+			go c.rotateLoopExtra(port, useTLS,
 				time.Duration(mins)*time.Minute, c.config.Client.RotateJitter)
 		}
 	}
@@ -471,6 +541,9 @@ func (c *Client) connectExtraPort(port int) {
 // pickRotationPort returns a random port from [server_port]+extra_ports for
 // the next planned rotation (0 = keep the configured main port).
 func (c *Client) pickRotationPort() int {
+	if len(c.tlsPortList()) > 0 {
+		return 0 // main dials TLS; prepareTLS picks a random TLS port
+	}
 	if !c.config.Client.RotateRandomPort {
 		return 0
 	}
@@ -524,7 +597,7 @@ func (c *Client) rotateLoopMain(base time.Duration, jitter float64) {
 // rotateLoopExtra restarts ONE extra-port connection on its own randomized
 // schedule (staggered against the main transport and other ports). On dial
 // failure the old connection is kept — rotation never causes an outage.
-func (c *Client) rotateLoopExtra(port int, base time.Duration, jitter float64) {
+func (c *Client) rotateLoopExtra(port int, useTLS bool, base time.Duration, jitter float64) {
 	c.mu.Lock()
 	stopCh := c.stopCh
 	c.mu.Unlock()
@@ -544,7 +617,7 @@ func (c *Client) rotateLoopExtra(port int, base time.Duration, jitter float64) {
 		if !c.reconnectMu.TryLock() {
 			continue // a reconnect/rotation is in flight — try next cycle
 		}
-		newEC, err := c.dialExtra(port)
+		newEC, err := c.dialExtra(port, useTLS)
 		if err != nil {
 			c.reconnectMu.Unlock()
 			c.logger.Warn("extra port rotation failed, keeping old connection",
@@ -582,7 +655,7 @@ func (c *Client) rotateLoopExtra(port int, base time.Duration, jitter float64) {
 			old.transport.Close()
 		}
 		c.logger.Info("extra port rotated",
-			zap.Int("port", port), zap.Duration("interval", d))
+			zap.Int("port", port), zap.Bool("tls", useTLS), zap.Duration("interval", d))
 	}
 }
 
@@ -788,7 +861,7 @@ func (c *Client) reconnectEx(closeExtras, refreshRoutes bool, dialPort int) {
 		c.prepareTLS(transport)
 
 		err = transport.Connect()
-		if err != nil && c.config.Client.TLSPort > 0 {
+		if err != nil && len(c.tlsPortList()) > 0 {
 			// ISP may kill the TLS port specifically — fall back to plain
 			// SSH on the same host so connectivity never dies completely.
 			c.logger.Warn("TLS connect failed, falling back to plain SSH",
@@ -863,6 +936,9 @@ func (c *Client) reconnectEx(closeExtras, refreshRoutes bool, dialPort int) {
 			c.closeExtraConnsLocked()
 			for _, extraPort := range c.config.Client.ExtraPorts {
 				c.connectExtraPort(extraPort)
+			}
+			for _, tp := range c.tlsPortList() {
+				c.connectTLSDataPort(tp)
 			}
 		}
 

@@ -131,21 +131,34 @@ func main() {
 	logger.Info("server stopped")
 }
 
-// applyTLS starts/stops the SSH-over-TLS listener to match cfg.
+// applyTLS reconciles ALL SSH-over-TLS listeners (tls_ports + legacy
+// tls_port) with cfg — ports can be added/removed while running.
 func applyTLS(server *ssh.Server, cfg *config.Config, logger *zap.Logger) {
+	ports := append([]int{}, cfg.Server.TLSPorts...)
 	if cfg.Server.TLSPort > 0 {
-		tlsCfg, err := ssh.ServerTLSConfig(cfg.Server.TLSCert, cfg.Server.TLSKey)
-		if err != nil {
-			logger.Error("TLS config failed", zap.Error(err))
-			return
+		dup := false
+		for _, p := range ports {
+			if p == cfg.Server.TLSPort {
+				dup = true
+				break
+			}
 		}
-		addr := fmt.Sprintf("%s:%d", cfg.Server.ListenAddr, cfg.Server.TLSPort)
-		if err := server.EnableTLS(addr, tlsCfg); err != nil {
-			logger.Error("TLS enable failed", zap.Error(err))
+		if !dup {
+			ports = append(ports, cfg.Server.TLSPort)
 		}
+	}
+	if len(ports) == 0 {
+		server.SyncTLS("", nil, nil)
 		return
 	}
-	server.DisableTLS()
+	tlsCfg, err := ssh.ServerTLSConfig(cfg.Server.TLSCert, cfg.Server.TLSKey)
+	if err != nil {
+		logger.Error("TLS config failed", zap.Error(err))
+		return
+	}
+	if err := server.SyncTLS(cfg.Server.ListenAddr, ports, tlsCfg); err != nil {
+		logger.Error("TLS sync failed", zap.Error(err))
+	}
 }
 
 // watchConfigTLS re-applies the TLS listener when server.yaml changes on disk

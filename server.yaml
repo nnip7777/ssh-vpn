@@ -2,8 +2,11 @@ server:
     listen_addr: 0.0.0.0
     listen_port: 2222
     extra_ports: [2223, 2224, 2225]
+    tls_ports: [8443, 9443, 10443]
+    tls_cert: tls_cert.pem
+    tls_key: tls_key.pem
     max_clients: 100
-    password: "changeme123"
+    password: "Changeme1234!"
     tun_name: ssh-vpn0
     tun_addr: 10.8.0.1
     tun_netmask: 255.255.255.0
