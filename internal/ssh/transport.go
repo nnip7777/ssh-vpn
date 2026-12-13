@@ -143,6 +143,10 @@ func (t *Transport) Connect() error {
 		tc.SetNoDelay(true)
 		tc.SetKeepAlive(true)
 		tc.SetKeepAlivePeriod(30 * time.Second)
+		// Kernel socket buffers:2MB each way — after a path dip the SSH
+		// stream restarts from a full window instead of slow-start from tiny.
+		_ = tc.SetReadBuffer(2 << 20)
+		_ = tc.SetWriteBuffer(2 << 20)
 	}
 
 	sshTarget := t.serverAddr
@@ -456,8 +460,10 @@ func NewServer(addr string, config *ssh.ServerConfig, manager *channel.Manager, 
 		tunIface: tunIface,
 		clients:  make(map[string]*ClientSession),
 		logger:   logger,
+		// fromTUN = download broadcast (internet → clients); deeper queue
+		// absorbs post-stall bursts so video keeps a full writeCh.
 		toTUN:    make(chan []byte, 8192),
-		fromTUN:  make(chan []byte, 8192),
+		fromTUN:  make(chan []byte, 16384),
 		stopCh:   make(chan struct{}),
 		vpnUsers: users,
 	}, nil
@@ -784,6 +790,8 @@ func (s *Server) acceptLoop(listener net.Listener) {
 func (s *Server) handleConnection(netConn net.Conn) {
 	if tc, ok := netConn.(*net.TCPConn); ok {
 		tc.SetNoDelay(true)
+		_ = tc.SetReadBuffer(2 << 20)
+		_ = tc.SetWriteBuffer(2 << 20)
 	}
 
 	sshConn, chans, reqs, err := ssh.NewServerConn(netConn, s.config)
@@ -799,9 +807,10 @@ func (s *Server) handleConnection(netConn net.Conn) {
 		conn:     sshConn,
 		channels: make(map[uint16]ssh.Channel),
 		types:    make(map[uint16]string),
-		writeCh:  make(chan []byte, 4096),
-		stopCh:   make(chan struct{}),
-		isVPN:    s.vpnUsers[sshConn.User()],
+		// Per-client download queue (video path):4096 →8192 packets.
+		writeCh: make(chan []byte, 8192),
+		stopCh:  make(chan struct{}),
+		isVPN:   s.vpnUsers[sshConn.User()],
 	}
 
 	s.mu.Lock()

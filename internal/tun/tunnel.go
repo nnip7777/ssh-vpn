@@ -52,6 +52,14 @@ type Tunnel struct {
 	tunWriteDrop uint64 // download: TUN write failed even after retries
 }
 
+// Packet-queue depths. Download (fromChannels) is the video stall cushion:
+// a ~1s path hiccup at8 Mbit ≈1 MB ≈700 packets —16k slots absorb bursts
+// after a dip without dropping (player keeps getting fed from the queue).
+const (
+	downloadQueueDepth = 16384
+	uploadQueueDepth   = 8192
+)
+
 // NewTunnel takes a channel.Provider — *channel.Set (desktop: main +
 // extra-port + TLS transports) or a bare *channel.Manager (mobile).
 func NewTunnel(iface *Interface, channels channel.Provider, compressor compress.Compressor, mtu int, logger *zap.Logger) *Tunnel {
@@ -64,8 +72,8 @@ func NewTunnel(iface *Interface, channels channel.Provider, compressor compress.
 		mtu:          mtu,
 		logger:       logger,
 		stopCh:       make(chan struct{}),
-		toChannels:   make(chan []byte, 8192),
-		fromChannels: make(chan []byte, 8192),
+		toChannels:   make(chan []byte, uploadQueueDepth),
+		fromChannels: make(chan []byte, downloadQueueDepth),
 	}
 }
 
