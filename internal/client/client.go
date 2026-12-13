@@ -647,7 +647,11 @@ func (c *Client) reconcileDataConns() {
 	defer c.reconcileMu.Unlock()
 
 	c.mu.Lock()
-	if !c.running || c.stopChClosedLocked() {
+	// Only stopCh — NOT c.running: Connect() kicks reconcile BEFORE Start()
+	// sets running=true. Checking running made the first pass a no-op and
+	// extras waited the full30s reconcileLoop tick («каналы поднимаются
+	// полминуты»). stopCh alone still aborts after Stop().
+	if c.stopChClosedLocked() {
 		c.mu.Unlock()
 		return
 	}
