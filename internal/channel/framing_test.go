@@ -118,25 +118,34 @@ func (s *shortWriter) Write(p []byte) (int, error) {
 }
 
 func TestHashPacketFlow(t *testing.T) {
-	mk := func(proto byte, src, dst [4]byte) []byte {
+	mk := func(proto byte, src, dst [4]byte, ports ...uint16) []byte {
 		p := make([]byte, 20)
 		p[0] = 0x45
 		p[9] = proto
 		copy(p[12:16], src[:])
 		copy(p[16:20], dst[:])
+		if len(ports) == 2 {
+			p = append(p, byte(ports[0]>>8), byte(ports[0]), byte(ports[1]>>8), byte(ports[1]))
+		}
 		return p
 	}
-	a1 := mk(6, [4]byte{1, 2, 3, 4}, [4]byte{5, 6, 7, 8})
-	a2 := mk(6, [4]byte{1, 2, 3, 4}, [4]byte{5, 6, 7, 8})
-	b := mk(6, [4]byte{9, 9, 9, 9}, [4]byte{5, 6, 7, 8})
+	a1 := mk(6, [4]byte{1, 2, 3, 4}, [4]byte{5, 6, 7, 8}, 1000, 443)
+	a2 := mk(6, [4]byte{1, 2, 3, 4}, [4]byte{5, 6, 7, 8}, 1000, 443)
+	b := mk(6, [4]byte{9, 9, 9, 9}, [4]byte{5, 6, 7, 8}, 1000, 443)
+	// Same IPs, different source port → different flow (parallel speedtest conns).
+	c := mk(6, [4]byte{1, 2, 3, 4}, [4]byte{5, 6, 7, 8}, 2000, 443)
 	h1, ok := HashPacketFlow(a1)
 	h2, _ := HashPacketFlow(a2)
 	hb, _ := HashPacketFlow(b)
+	hc, _ := HashPacketFlow(c)
 	if !ok || h1 != h2 {
 		t.Fatalf("same flow must hash equal: %d %d ok=%v", h1, h2, ok)
 	}
 	if h1 == hb {
 		t.Fatalf("different flows must differ")
+	}
+	if h1 == hc {
+		t.Fatalf("same IPs different ports must differ (5-tuple)")
 	}
 	if _, ok := HashPacketFlow([]byte("not ip")); ok {
 		t.Fatal("non-IP must return false")
