@@ -20,6 +20,8 @@ type ServerConfig struct {
 	AuthorizedKeysPath string
 	MaxAuthTries       int
 	Password           string
+	// Encryption: "aes256-gcm" (default) or "none" (benchmark only).
+	Encryption string
 }
 
 type rateLimiter struct {
@@ -128,6 +130,12 @@ func NewSSHServerConfig(cfg *ServerConfig, logger *zap.Logger) (*ssh.ServerConfi
 		MaxAuthTries:  cfg.MaxAuthTries,
 		ServerVersion: "SSH-2.0-OpenSSH_8.9",
 	}
+	// Test mode: encryption=none isolates channel balancing/framing cost.
+	// Only for controlled benchmarks — never for production traffic.
+	if cfg.Encryption == "none" {
+		sshConfig.Ciphers = []string{"none"}
+		logger.Warn("SSH encryption DISABLED (none cipher) — benchmark mode only")
+	}
 
 	sshConfig.AddHostKey(hostKey)
 
@@ -195,14 +203,20 @@ type ClientConfig struct {
 	Username       string
 	Password       string
 	PrivateKeyPath string
+	// Encryption: "aes256-gcm" (default) or "none" (benchmark only).
+	Encryption string
 }
 
 func NewSSHClientConfig(cfg *ClientConfig, logger *zap.Logger) (*ssh.ClientConfig, error) {
 	sshConfig := &ssh.ClientConfig{
-		User: cfg.Username,
-		Auth: []ssh.AuthMethod{},
+		User:            cfg.Username,
+		Auth:            []ssh.AuthMethod{},
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
 		Timeout:         10 * time.Second,
+	}
+	if cfg.Encryption == "none" {
+		sshConfig.Ciphers = []string{"none"}
+		logger.Warn("SSH encryption DISABLED (none cipher) — benchmark mode only")
 	}
 
 	if cfg.Password != "" {

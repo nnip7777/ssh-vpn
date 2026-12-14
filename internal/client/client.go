@@ -2,6 +2,7 @@ package client
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"math/rand"
 	"net"
@@ -13,10 +14,15 @@ import (
 	"github.com/nnip7777/ssh-vpn/internal/channel"
 	"github.com/nnip7777/ssh-vpn/internal/compress"
 	"github.com/nnip7777/ssh-vpn/internal/config"
+	"github.com/nnip7777/ssh-vpn/internal/speedtest"
 	sshtransport "github.com/nnip7777/ssh-vpn/internal/ssh"
 	"github.com/nnip7777/ssh-vpn/internal/tun"
 	"go.uber.org/zap"
+	"golang.org/x/crypto/ssh"
 )
+
+// speedtestPort is the VPS-side plain-TCP benchmark listener (cmd/server).
+const speedtestPort = 19999
 
 type extraConn struct {
 	transport   *sshtransport.Transport
@@ -89,6 +95,7 @@ func New(cfg *config.Config, logger *zap.Logger) (*Client, error) {
 		Username:       cfg.Client.Username,
 		Password:       cfg.Client.Password,
 		PrivateKeyPath: cfg.Client.PrivateKeyPath,
+		Encryption:     cfg.Security.Encryption,
 	}
 
 	var comp compress.Compressor
@@ -220,6 +227,7 @@ func (c *Client) rebuildSSHConfig() {
 		Username:       c.config.Client.Username,
 		Password:       c.config.Client.Password,
 		PrivateKeyPath: c.config.Client.PrivateKeyPath,
+		Encryption:     c.config.Security.Encryption,
 	}
 }
 
@@ -329,6 +337,57 @@ func (c *Client) negotiateTLS(transport *sshtransport.Transport) {
 	c.logger.Info("SSH-over-TLS agreed with server", zap.Ints("ports", have))
 }
 
+// serveSpeedtestCtrl accepts "speedtest-ctrl" channels opened by the server.
+// Request JSON rides in ExtraData; reply JSON is written to the channel.
+// tunnel → dial VPS tun IP (through VPN); raw → dial public IP (no VPN).
+func (c *Client) serveSpeedtestCtrl(sc *ssh.Client) {
+	chans := sc.HandleChannelOpen("speedtest-ctrl")
+	if chans == nil {
+		return
+	}
+	for nc := range chans {
+		go c.handleSpeedtestCtrl(nc)
+	}
+}
+
+func (c *Client) handleSpeedtestCtrl(nc ssh.NewChannel) {
+	var p struct {
+		Target string `json:"target"`
+		Conns  int    `json:"conns"`
+		Bytes  uint64 `json:"bytes"`
+	}
+	if err := json.Unmarshal(nc.ExtraData(), &p); err != nil {
+		_ = nc.Reject(ssh.ConnectionFailed, "bad payload")
+		return
+	}
+	ch, reqs, err := nc.Accept()
+	if err != nil {
+		return
+	}
+	go ssh.DiscardRequests(reqs)
+	defer ch.Close()
+
+	if p.Conns <= 0 {
+		p.Conns = 4
+	}
+	if p.Bytes == 0 {
+		p.Bytes = 16 << 20
+	}
+	host := c.config.Client.ServerAddr
+	if p.Target == "tunnel" {
+		host = "10.8.0.1" // server TUN addr — traffic goes through the VPN
+	}
+	target := fmt.Sprintf("%s:%d", host, speedtestPort)
+	down, up := speedtest.Run(target, p.Conns, p.Bytes)
+	out, _ := json.Marshal(map[string]any{
+		"target": p.Target,
+		"conns":  p.Conns,
+		"down":   down,
+		"up":     up,
+	})
+	_, _ = ch.Write(out)
+}
+
 func (c *Client) Connect() error {
 	c.mu.Lock()
 
@@ -365,6 +424,13 @@ func (c *Client) Connect() error {
 	}
 
 	c.transport = transport
+
+	// Benchmark hook: server opens a "speedtest-ctrl" channel; we run a TCP
+	// speed test to the VPS listener (tunnel = VPN path, raw = public IP)
+	// and write JSON back on the same channel.
+	if sc := transport.GetConnection(); sc != nil {
+		go c.serveSpeedtestCtrl(sc)
+	}
 
 	handshake := sshtransport.NewClientHandshake(transport.GetConnection(), c.logger)
 	handshake.SetChannelRatios(c.config.Channels.ReadRatio, c.config.Channels.WriteRatio)
@@ -1211,10 +1277,10 @@ func (c *Client) IsRunning() bool {
 	return c.running
 }
 
-// channelPlanFor maps a dialed port to its SINGLE-channel role: the first
-// four ports of each group (plain SSH / TLS) carry a READ channel, the rest
-// a WRITE channel → global budget8R (4+4) + 4W (2+2) over12 connections.
-// One connection = one channel: an ISP cut kills exactly one channel.
+// channelPlanFor maps a dialed port to its SINGLE-channel role: the group is
+// split in HALF — first half READ, second half WRITE → equal R/W budget
+// (8 ports →4R+4W,6 ports →3R+3W,2 ports →1R+1W). One connection = one
+// channel: an ISP cut kills exactly one channel.
 func (c *Client) channelPlanFor(port int, useTLS bool) (reads, writes int) {
 	var group []int
 	if useTLS {
@@ -1225,16 +1291,12 @@ func (c *Client) channelPlanFor(port int, useTLS bool) (reads, writes int) {
 	n := len(group)
 	for i, p := range group {
 		if p == port {
-			if n <= 2 {
-				// tiny group: first read, rest write
-				if i == 0 {
-					return 1, 0
-				}
-				return 0, 1
+			if n <= 1 {
+				return 1, 0
 			}
-			// Last2 ports of the group are WRITE, the rest READ —
-			//6 ports →4R+2W,8 ports →6R+2W (R1..R6 / W1..W2).
-			if i < n-2 {
+			// Equal split: first⌈n/2⌉ READ, rest WRITE (8→4+4,6→3+3,4→2+2).
+			half := (n + 1) / 2
+			if i < half {
 				return 1, 0
 			}
 			return 0, 1

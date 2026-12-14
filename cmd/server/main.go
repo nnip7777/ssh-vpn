@@ -1,8 +1,11 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -11,12 +14,16 @@ import (
 	"github.com/nnip7777/ssh-vpn/internal/channel"
 	"github.com/nnip7777/ssh-vpn/internal/config"
 	"github.com/nnip7777/ssh-vpn/internal/logutil"
+	"github.com/nnip7777/ssh-vpn/internal/speedtest"
 	"github.com/nnip7777/ssh-vpn/internal/ssh"
 	"github.com/nnip7777/ssh-vpn/internal/tun"
 	"github.com/nnip7777/ssh-vpn/internal/version"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
+
+// speedtestPort matches internal/client speedtestPort — VPS-side bench listener.
+const speedtestPort = 19999
 
 func main() {
 	configPath := flag.String("config", "server.yaml", "path to config file")
@@ -56,6 +63,7 @@ func main() {
 		AuthorizedKeysPath: "authorized_keys",
 		MaxAuthTries:       3,
 		Password:           cfg.Server.Password,
+		Encryption:         cfg.Security.Encryption,
 	}, logger)
 	if err != nil {
 		logger.Fatal("failed to create SSH config", zap.Error(err))
@@ -100,6 +108,20 @@ func main() {
 
 	server.Start()
 	go server.BroadcastToClients()
+
+	// Plain-TCP benchmark listener (channel speed test through the tunnel).
+	go func() {
+		ln, err := net.Listen("tcp", fmt.Sprintf(":%d", speedtestPort))
+		if err != nil {
+			logger.Warn("speedtest listener failed", zap.Error(err))
+			return
+		}
+		logger.Info("speedtest listener", zap.Int("port", speedtestPort))
+		speedtest.Serve(ln)
+	}()
+
+	// Control HTTP on localhost:9091 — trigger benchmarks from the VPS shell.
+	go startControlHTTP(server, logger)
 
 	// F: SSH-over-TLS listener — enabled now if configured, and hot-applied
 	// when server.yaml changes (tls_port added/removed) without a restart.
@@ -251,5 +273,48 @@ func fmtBytes(b float64) string {
 		return fmt.Sprintf("%.1fKB/s", b/float64(KB))
 	default:
 		return fmt.Sprintf("%.0fB/s", b)
+	}
+}
+
+// startControlHTTP: POST /speedtest {"target":"tunnel|raw","conns":4,"bytes":16777216}
+// → forwards to the connected VPN client via SSH global request, returns its JSON.
+func startControlHTTP(server *ssh.Server, logger *zap.Logger) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/speedtest", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "POST only", http.StatusMethodNotAllowed)
+			return
+		}
+		var body struct {
+			Target string `json:"target"`
+			Conns  int    `json:"conns"`
+			Bytes  uint64 `json:"bytes"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Target == "" {
+			body.Target = "tunnel"
+		}
+		if body.Conns <= 0 {
+			body.Conns = 4
+		}
+		if body.Bytes == 0 {
+			body.Bytes = 16 << 20
+		}
+		payload, _ := json.Marshal(body)
+		resp, err := server.RequestSpeedtest(payload, 90*time.Second)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(resp)
+	})
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "ok clients=%d\n", server.GetClientCount())
+	})
+	addr := "127.0.0.1:9091"
+	logger.Info("control HTTP", zap.String("addr", addr))
+	if err := http.ListenAndServe(addr, mux); err != nil {
+		logger.Warn("control HTTP stopped", zap.Error(err))
 	}
 }

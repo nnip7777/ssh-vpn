@@ -986,6 +986,54 @@ func (s *Server) GetClientCount() int {
 	return len(s.clients)
 }
 
+// RequestSpeedtest opens a "speedtest-ctrl" channel to the first VPN client
+// (payload = JSON request in ExtraData) and reads its JSON reply until EOF.
+// Client runs the actual TCP test against the speedtest listener.
+func (s *Server) RequestSpeedtest(payload []byte, timeout time.Duration) ([]byte, error) {
+	s.mu.RLock()
+	var target *ClientSession
+	for _, c := range s.clients {
+		if c.isVPN && c.conn != nil {
+			target = c
+			break
+		}
+	}
+	s.mu.RUnlock()
+	if target == nil {
+		return nil, fmt.Errorf("no VPN client connected")
+	}
+
+	type res struct {
+		data []byte
+		err  error
+	}
+	done := make(chan res, 1)
+	go func() {
+		conn, reqs, err := target.conn.OpenChannel("speedtest-ctrl", payload)
+		if err != nil {
+			done <- res{nil, fmt.Errorf("open speedtest channel: %w", err)}
+			return
+		}
+		go ssh.DiscardRequests(reqs)
+		defer conn.Close()
+		data, err := io.ReadAll(conn)
+		done <- res{data, err}
+	}()
+
+	select {
+	case r := <-done:
+		if r.err != nil {
+			return nil, r.err
+		}
+		if len(r.data) == 0 {
+			return nil, fmt.Errorf("empty speedtest reply")
+		}
+		return r.data, nil
+	case <-time.After(timeout):
+		return nil, fmt.Errorf("speedtest request timeout")
+	}
+}
+
 func (s *Server) WaitForShutdown(timeout time.Duration) error {
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()

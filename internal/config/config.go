@@ -135,7 +135,7 @@ func DefaultConfig() *Config {
 		Server: ServerConfig{
 			ListenAddr: "0.0.0.0",
 			ListenPort: 2222,
-			ExtraPorts: []int{2223, 2224, 2225},
+			ExtraPorts: []int{2223, 2224, 2225, 2226, 2227, 2228, 2229},
 			MaxClients: 100,
 			TUNName:    "ssh-vpn0",
 			TUNAddr:    "10.8.0.1",
@@ -146,6 +146,7 @@ func DefaultConfig() *Config {
 		Client: ClientConfig{
 			ServerAddr:       "localhost",
 			ServerPort:       2222,
+			ExtraPorts:       []int{2223, 2224, 2225, 2226, 2227, 2228, 2229},
 			TUNName:          "ssh-vpn0",
 			TUNAddr:          "10.8.0.2",
 			TUNNetmask:       "255.255.255.0",
