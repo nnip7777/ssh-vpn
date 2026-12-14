@@ -171,19 +171,17 @@ func (c *Channel) Close() error {
 	return nil
 }
 
+// IsHealthy: idle ≠ dead. A VPN channel may legitimately carry no packets
+// for minutes (paused video, write-leg quiet) — killing it after timeout
+// (was30s) mid-session collapsed throughput and made TV show «плохая сеть»
+// ~30s after start. Dead transports are detected by SSH keepalive + Read
+// errors → Drop; this only reports closed/failed wrappers.
+// timeout is kept for call-site compatibility and ignored.
 func (c *Channel) IsHealthy(timeout time.Duration) bool {
+	_ = timeout
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if c.closed || c.State == StateFailed {
-		return false
-	}
-	if c.Stats.PacketsSent == 0 && c.Stats.PacketsRecv == 0 {
-		return true
-	}
-	if time.Since(c.Stats.LastActivity) > timeout {
-		return false
-	}
-	return true
+	return !c.closed && c.State != StateFailed
 }
 
 func (c *Channel) GetStats() Stats {
