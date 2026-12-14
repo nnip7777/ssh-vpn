@@ -101,14 +101,14 @@ func runOne(target string, dir uint8, size uint64) Result {
 	if dir == DirUp {
 		name = "up"
 	}
-	res := Result{Dir: name, Bytes: size, Target: target, Conns: 1}
-	c, err := net.DialTimeout("tcp", target, 5*time.Second)
+	res := Result{Dir: name, Target: target, Conns: 1}
+	c, err := net.DialTimeout("tcp", target, 30*time.Second)
 	if err != nil {
 		res.Err = err.Error()
-		return res
+		return res // Bytes stays 0 — failed conns must not inflate Mbps
 	}
 	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(60 * time.Second))
+	_ = c.SetDeadline(time.Now().Add(180 * time.Second))
 
 	hdr := make([]byte, headerLen)
 	copy(hdr[0:4], magic)
@@ -130,9 +130,12 @@ func runOne(target string, dir uint8, size uint64) Result {
 		}
 		if dir == DirDown {
 			r, err := c.Read(buf[:n])
-			if err != nil && moved == 0 {
-				res.Err = err.Error()
-				return res
+			if err != nil {
+				if moved == 0 {
+					res.Err = err.Error()
+					return res
+				}
+				break // partial down is still a valid measurement
 			}
 			if r == 0 {
 				break
@@ -154,7 +157,7 @@ func runOne(target string, dir uint8, size uint64) Result {
 	}
 	// ack (server reports what it moved; for up we already know)
 	ack := make([]byte, 8)
-	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
 	if dir == DirDown {
 		if _, err := io.ReadFull(c, ack); err == nil {
 			if a := binary.BigEndian.Uint64(ack); a > 0 {
@@ -173,8 +176,9 @@ func runOne(target string, dir uint8, size uint64) Result {
 }
 
 // Run parallel test: `conns` connections, each transferring `perConn` bytes
-// per direction. Returns aggregate down and up results.
-func Run(target string, conns int, perConn uint64) (down, up Result) {
+// per direction. dir "" = both phases; "down" / "up" = single phase.
+// Returns aggregate down and up results (unused side has Bytes=0).
+func Run(target string, conns int, perConn uint64, dir string) (down, up Result) {
 	if conns < 1 {
 		conns = 1
 	}
@@ -188,46 +192,49 @@ func Run(target string, conns int, perConn uint64) (down, up Result) {
 		errD   string
 		errU   string
 	)
-	// Phase1: download
-	start := time.Now()
-	var wg sync.WaitGroup
-	for i := 0; i < conns; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			r := runOne(target, DirDown, perConn)
-			mu.Lock()
-			totalD += r.Bytes
-			if r.Err != "" && errD == "" {
-				errD = r.Err
-			}
-			mu.Unlock()
-		}()
+	runPhase := func(d uint8, total *uint64, errS *string) {
+		start := time.Now()
+		var wg sync.WaitGroup
+		for i := 0; i < conns; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				r := runOne(target, d, perConn)
+				mu.Lock()
+				*total += r.Bytes
+				if r.Err != "" && *errS == "" {
+					*errS = r.Err
+				}
+				mu.Unlock()
+			}()
+		}
+		wg.Wait()
+		_ = start
 	}
-	wg.Wait()
-	downSecs := time.Since(start).Seconds()
-	if downSecs <= 0 {
-		downSecs = 0.001
+	// Phase1: download
+	var downSecs float64
+	if dir == "" || dir == "down" {
+		start := time.Now()
+		runPhase(DirDown, &totalD, &errD)
+		downSecs = time.Since(start).Seconds()
+		if downSecs <= 0 {
+			downSecs = 0.001
+		}
 	}
 	// Phase2: upload
-	upStart := time.Now()
-	var wu sync.WaitGroup
-	for i := 0; i < conns; i++ {
-		wu.Add(1)
-		go func() {
-			defer wu.Done()
-			r := runOne(target, DirUp, perConn)
-			mu.Lock()
-			totalU += r.Bytes
-			if r.Err != "" && errU == "" {
-				errU = r.Err
-			}
-			mu.Unlock()
-		}()
+	var upSecs float64
+	if dir == "" || dir == "up" {
+		upStart := time.Now()
+		runPhase(DirUp, &totalU, &errU)
+		upSecs = time.Since(upStart).Seconds()
+		if upSecs <= 0 {
+			upSecs = 0.001
+		}
 	}
-	wu.Wait()
-	upSecs := time.Since(upStart).Seconds()
-	if upSecs <= 0 {
+	if dir == "up" {
+		downSecs = 0.001
+	}
+	if dir == "down" {
 		upSecs = 0.001
 	}
 	down = Result{

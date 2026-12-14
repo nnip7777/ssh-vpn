@@ -20,8 +20,38 @@ type ServerConfig struct {
 	AuthorizedKeysPath string
 	MaxAuthTries       int
 	Password           string
-	// Encryption: "aes256-gcm" (default) or "none" (benchmark only).
+	// Encryption: "aes256-gcm" (default), "chacha20-poly1305", or "none"
+	// (benchmark only).
 	Encryption string
+}
+
+// cipherList maps config encryption name → SSH cipher preference list.
+// Empty/unknown → nil (library defaults).
+func cipherList(enc string) []string {
+	switch enc {
+	case "none":
+		return []string{"none"}
+	case "chacha20-poly1305":
+		return []string{"chacha20-poly1305@openssh.com"}
+	case "aes256-gcm":
+		return []string{"aes256-gcm@openssh.com"}
+	default:
+		return nil
+	}
+}
+
+// clientCipherList is what the CLIENT offers. For AEAD benchmarks it offers
+// BOTH modern ciphers so the server can pin either one without a client
+// config change. "none" still requires both ends (not in library defaults).
+func clientCipherList(enc string) []string {
+	switch enc {
+	case "none":
+		return []string{"none"}
+	case "chacha20-poly1305", "aes256-gcm":
+		return []string{"aes256-gcm@openssh.com", "chacha20-poly1305@openssh.com"}
+	default:
+		return nil
+	}
 }
 
 type rateLimiter struct {
@@ -132,9 +162,14 @@ func NewSSHServerConfig(cfg *ServerConfig, logger *zap.Logger) (*ssh.ServerConfi
 	}
 	// Test mode: encryption=none isolates channel balancing/framing cost.
 	// Only for controlled benchmarks — never for production traffic.
-	if cfg.Encryption == "none" {
-		sshConfig.Ciphers = []string{"none"}
-		logger.Warn("SSH encryption DISABLED (none cipher) — benchmark mode only")
+	// Server PINS the cipher under test; client offers a compatible list.
+	if ciphers := cipherList(cfg.Encryption); ciphers != nil {
+		sshConfig.Ciphers = ciphers
+		if cfg.Encryption == "none" {
+			logger.Warn("SSH encryption DISABLED (none cipher) — benchmark mode only")
+		} else {
+			logger.Info("SSH cipher pinned", zap.String("cipher", cfg.Encryption))
+		}
 	}
 
 	sshConfig.AddHostKey(hostKey)
@@ -203,7 +238,8 @@ type ClientConfig struct {
 	Username       string
 	Password       string
 	PrivateKeyPath string
-	// Encryption: "aes256-gcm" (default) or "none" (benchmark only).
+	// Encryption: "aes256-gcm" (default), "chacha20-poly1305", or "none"
+	// (benchmark only).
 	Encryption string
 }
 
@@ -214,9 +250,15 @@ func NewSSHClientConfig(cfg *ClientConfig, logger *zap.Logger) (*ssh.ClientConfi
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
 		Timeout:         10 * time.Second,
 	}
-	if cfg.Encryption == "none" {
-		sshConfig.Ciphers = []string{"none"}
-		logger.Warn("SSH encryption DISABLED (none cipher) — benchmark mode only")
+	// Client OFFERS ciphers (server pins the one under test) so a server-side
+	// encryption switch does not require a client config change.
+	if ciphers := clientCipherList(cfg.Encryption); ciphers != nil {
+		sshConfig.Ciphers = ciphers
+		if cfg.Encryption == "none" {
+			logger.Warn("SSH encryption DISABLED (none cipher) — benchmark mode only")
+		} else {
+			logger.Info("SSH ciphers offered", zap.Strings("ciphers", ciphers))
+		}
 	}
 
 	if cfg.Password != "" {

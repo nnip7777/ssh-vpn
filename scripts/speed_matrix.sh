@@ -14,32 +14,54 @@
 #
 # Encryption none: set security.encryption: none in BOTH server.yaml and
 # client.yaml, restart BOTH, then run this script.
+#
+# Usage: speed_matrix.sh [tunnel|raw|all]   env: CONNS BYTES LABEL DIR
+# DIR=down|up runs a single phase (default: both sequentially via separate calls).
 set -euo pipefail
 
 CTL="${CTL:-http://127.0.0.1:9091/speedtest}"
 CONNS="${CONNS:-4}"
-BYTES="${BYTES:-16777216}" #16 MiB per direction per connection
+BYTES="${BYTES:-4194304}" #4 MiB per direction per connection
 LABEL="${LABEL:-run}"
+DIR="${DIR:-}" # empty = both in one call; down|up = single phase
 
 run() {
   local target="$1"
-  echo "=== ${LABEL} target=${target} conns=${CONNS} ==="
-  curl -sS -m 120 -X POST "$CTL" \
+  local dir="${2:-}"
+  echo "=== ${LABEL} target=${target} conns=${CONNS} dir=${dir:-both} ==="
+  local djson="\"dir\":\"${dir}\""
+  if [ -z "$dir" ]; then djson="\"dir\":\"\""; fi
+  curl -sS -m 320 -X POST "$CTL" \
     -H 'Content-Type: application/json' \
-    -d "{\"target\":\"${target}\",\"conns\":${CONNS},\"bytes\":${BYTES}}" \
+    -d "{\"target\":\"${target}\",\"conns\":${CONNS},\"bytes\":${BYTES},${djson}}" \
     | python3 -m json.tool 2>/dev/null || echo "(no json)"
   echo
 }
 
+run_split() {
+  local target="$1"
+  run "$target" down
+  run "$target" up
+}
+
 case "${1:-all}" in
-  tunnel) run tunnel ;;
-  raw)    run raw ;;
+  tunnel)
+    if [ -n "$DIR" ]; then run tunnel "$DIR"; else run_split tunnel; fi
+    ;;
+  raw)
+    if [ -n "$DIR" ]; then run raw "$DIR"; else run_split raw; fi
+    ;;
   all)
-    run raw
-    run tunnel
+    if [ -n "$DIR" ]; then
+      run raw "$DIR"
+      run tunnel "$DIR"
+    else
+      run_split raw
+      run_split tunnel
+    fi
     ;;
   *)
-    echo "usage: $0 [tunnel|raw|all]"
+    echo "usage: $0 [tunnel|raw|all]  (env: CONNS BYTES LABEL DIR=down|up)"
     exit 1
     ;;
 esac

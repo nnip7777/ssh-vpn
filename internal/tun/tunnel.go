@@ -56,8 +56,8 @@ type Tunnel struct {
 // a ~1s path hiccup at8 Mbit ≈1 MB ≈700 packets —16k slots absorb bursts
 // after a dip without dropping (player keeps getting fed from the queue).
 const (
-	downloadQueueDepth = 16384
-	uploadQueueDepth   = 8192
+	downloadQueueDepth = 128
+	uploadQueueDepth   = 2048
 )
 
 // NewTunnel takes a channel.Provider — *channel.Set (desktop: main +
@@ -151,29 +151,55 @@ func (t *Tunnel) readFromTUN() {
 }
 
 func (t *Tunnel) writeToTUN() {
+	// Parallel drain: a single utun writer serializes all download packets
+	// and back-pressures the whole SSH window (server drop_q climbs, inner
+	// TCP retransmits). N workers, flow-pinned so one TCP stream stays in
+	// order; different flows go in parallel.
+	const workers = 4
+	queues := make([]chan []byte, workers)
+	for i := range queues {
+		queues[i] = make(chan []byte, downloadQueueDepth/workers)
+		go t.tunWriter(queues[i])
+	}
+
+	var rr uint64
 	for {
 		select {
 		case <-t.stopCh:
+			for _, q := range queues {
+				close(q)
+			}
 			return
 		case pkt := <-t.fromChannels:
-			// Retry a couple of times (utun can transiently refuse writes);
-			// a lost inner packet forces an end-to-end TCP retransmit → the
-			// visible "video froze for1-2s" stall.
-			var err error
-			for attempt := 0; attempt < 3; attempt++ {
-				if _, err = t.iface.Write(pkt); err == nil {
-					break
-				}
-				select {
-				case <-t.stopCh:
-					return
-				case <-time.After(20 * time.Millisecond):
-				}
+			idx := int(atomic.AddUint64(&rr, 1) % workers)
+			if flow, ok := channel.HashPacketFlow(pkt); ok {
+				idx = int(flow % workers)
 			}
-			if err != nil {
-				atomic.AddUint64(&t.tunWriteDrop, 1)
-				t.logger.Error("failed to write to TUN", zap.Error(err))
+			select {
+			case queues[idx] <- pkt:
+			default:
+				atomic.AddUint64(&t.droppedQueue, 1)
 			}
+		}
+	}
+}
+
+func (t *Tunnel) tunWriter(q <-chan []byte) {
+	for pkt := range q {
+		var err error
+		for attempt := 0; attempt < 3; attempt++ {
+			if _, err = t.iface.Write(pkt); err == nil {
+				break
+			}
+			select {
+			case <-t.stopCh:
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
+		if err != nil {
+			atomic.AddUint64(&t.tunWriteDrop, 1)
+			t.logger.Error("failed to write to TUN", zap.Error(err))
 		}
 	}
 }

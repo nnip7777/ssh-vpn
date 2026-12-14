@@ -145,8 +145,8 @@ func (t *Transport) Connect() error {
 		tc.SetKeepAlivePeriod(30 * time.Second)
 		// Kernel socket buffers:2MB each way — after a path dip the SSH
 		// stream restarts from a full window instead of slow-start from tiny.
-		_ = tc.SetReadBuffer(2 << 20)
-		_ = tc.SetWriteBuffer(2 << 20)
+		_ = tc.SetReadBuffer(256 << 10)
+		_ = tc.SetWriteBuffer(256 << 10)
 	}
 
 	sshTarget := t.serverAddr
@@ -422,6 +422,10 @@ type Server struct {
 	stats          EventStats
 	statsMu        sync.Mutex
 	vpnUsers       map[string]bool
+	// Download-path drop counters (diagnosis: SSH wire ≠ speedtest payload).
+	dropFromTUN atomic.Uint64 // fromTUN overflow
+	dropWriteCh atomic.Uint64 // per-client writeCh overflow
+	dropQ       atomic.Uint64 // per-channel queue overflow
 	// F: optional SSH-over-TLS listeners (several ports), enabled/disabled
 	// at runtime (hot reload of server.yaml — no server restart).
 	tlsMu        sync.Mutex
@@ -439,6 +443,10 @@ type ClientSession struct {
 	channelsVer int
 	isVPN       bool
 	mu          sync.RWMutex
+	// Parallel download: dispatcher hashes flow → per-channel queue; each
+	// channel has its own writer so a blocked SSH window only stalls that
+	// channel's flows (not head-of-line across all of them).
+	dispStop chan struct{}
 }
 
 func NewServer(addr string, config *ssh.ServerConfig, manager *channel.Manager, tunIface *tun.Interface, vpnUsers []string, logger *zap.Logger) (*Server, error) {
@@ -462,8 +470,8 @@ func NewServer(addr string, config *ssh.ServerConfig, manager *channel.Manager, 
 		logger:   logger,
 		// fromTUN = download broadcast (internet → clients); deeper queue
 		// absorbs post-stall bursts so video keeps a full writeCh.
-		toTUN:    make(chan []byte, 8192),
-		fromTUN:  make(chan []byte, 16384),
+		toTUN:    make(chan []byte, 256),
+		fromTUN:  make(chan []byte, 128),
 		stopCh:   make(chan struct{}),
 		vpnUsers: users,
 	}, nil
@@ -586,6 +594,9 @@ func (s *Server) flushStats() {
 		zap.Uint64("tun_write_errors", tunWrErr),
 		zap.Uint64("sshd_conns", sshdConn),
 		zap.Uint64("sshd_fails", sshdFail),
+		zap.Uint64("drop_from_tun", s.dropFromTUN.Swap(0)),
+		zap.Uint64("drop_write_ch", s.dropWriteCh.Swap(0)),
+		zap.Uint64("drop_q", s.dropQ.Swap(0)),
 	)
 }
 
@@ -657,9 +668,13 @@ func (s *Server) readFromTUN() {
 		pkt := make([]byte, n)
 		copy(pkt, buf[:n])
 		serverPutBuf(bufp)
+		// Blocking send: backpressure propagates to the kernel TUN queue
+		// (fq_codel there) instead of us dropping mid-stream — drops caused
+		// an inner-TCP retransmit death spiral (drop_q ~50% of packets).
 		select {
 		case s.fromTUN <- pkt:
-		default:
+		case <-s.stopCh:
+			return
 		}
 	}
 }
@@ -687,7 +702,9 @@ func (s *Server) BroadcastToClients() {
 			for _, client := range s.clients {
 				select {
 				case client.writeCh <- pkt:
-				default:
+				case <-s.stopCh:
+					s.mu.RUnlock()
+					return
 				}
 			}
 			s.mu.RUnlock()
@@ -695,10 +712,61 @@ func (s *Server) BroadcastToClients() {
 	}
 }
 
-func (s *Server) clientWriter(client *ClientSession) {
+// framePool recycles download frames (12B header + ≤1500B payload).
+var framePool = sync.Pool{
+	New: func() any {
+		b := make([]byte, protocol.HeaderSize+1600)
+		return &b
+	},
+}
+
+// downloadWriter owns ONE ssh.Channel's download path: drains its queue,
+// frames, writes. A blocked channel stalls only its own flows.
+func (s *Server) downloadWriter(ch ssh.Channel, q <-chan []byte, done chan<- struct{}) {
+	defer close(done)
+	for data := range q {
+		bufp := framePool.Get().(*[]byte)
+		framed := (*bufp)[:protocol.HeaderSize+len(data)]
+		framed[2] = protocol.ChannelTypeRead
+		framed[3] = protocol.MsgData
+		binary.BigEndian.PutUint32(framed[4:8], uint32(time.Now().UnixNano()))
+		binary.BigEndian.PutUint32(framed[8:12], uint32(len(data)))
+		copy(framed[protocol.HeaderSize:], data)
+		_, err := ch.Write(framed)
+		framePool.Put(bufp)
+		if err != nil {
+			// Channel dead — drop remaining queue, exit.
+			for range q {
+			}
+			return
+		}
+	}
+}
+
+// clientDispatcher: read writeCh once, hash flow → channel queue.
+// Replaces the old single-threaded clientWriter (head-of-line blocker).
+func (s *Server) clientDispatcher(client *ClientSession) {
 	defer close(client.stopCh)
+	defer close(client.dispStop)
+
 	var rrIndex uint64
 	var lastVer int
+	// Per-channel queues keyed by position in readChs (stable sort order).
+	var queues []chan []byte
+	var writersDone []chan struct{}
+
+	stopWriters := func() {
+		for _, q := range queues {
+			close(q)
+		}
+		for _, d := range writersDone {
+			<-d
+		}
+		queues = nil
+		writersDone = nil
+	}
+	defer stopWriters()
+
 	for {
 		select {
 		case <-s.stopCh:
@@ -711,8 +779,6 @@ func (s *Server) clientWriter(client *ClientSession) {
 			client.mu.RLock()
 			ver := len(client.channels)
 			if ver != lastVer {
-				// Stable order (map iteration is random) so flow→channel
-				// pinning stays consistent between rebuilds.
 				type rc struct {
 					id uint16
 					ch ssh.Channel
@@ -729,28 +795,37 @@ func (s *Server) clientWriter(client *ClientSession) {
 					client.readChs = append(client.readChs, t.ch)
 				}
 				lastVer = ver
+				// Rebuild writer set: stop old, start one per channel.
+				client.mu.RUnlock()
+				stopWriters()
+				client.mu.RLock()
+				for _, ch := range client.readChs {
+					q := make(chan []byte, 32)
+					done := make(chan struct{})
+					go s.downloadWriter(ch, q, done)
+					queues = append(queues, q)
+					writersDone = append(writersDone, done)
+				}
 			}
 			readChs := client.readChs
+			n := len(queues)
 			client.mu.RUnlock()
 
-			if len(readChs) > 0 {
-				// Flow-pinned: same flow → same channel (no cross-channel
-				// reorder for one TCP stream); non-IP falls back to round-robin.
-				idx := len(readChs) - 1
-				if flow, ok := channel.HashPacketFlow(data); ok {
-					idx = int(flow % uint32(len(readChs)))
-				} else {
-					idx = int(atomic.AddUint64(&rrIndex, 1) % uint64(len(readChs)))
-				}
-				// Frame here: readChs are raw ssh.Channel (bypass Channel.Write);
-				// the client's Channel.Read expects protocol frames.
-				framed := make([]byte, protocol.HeaderSize+len(data))
-				framed[2] = protocol.ChannelTypeRead
-				framed[3] = protocol.MsgData
-				binary.BigEndian.PutUint32(framed[4:8], uint32(atomic.AddUint64(&rrIndex, 1)))
-				binary.BigEndian.PutUint32(framed[8:12], uint32(len(data)))
-				copy(framed[protocol.HeaderSize:], data)
-				readChs[idx].Write(framed)
+			if n == 0 || len(readChs) == 0 {
+				continue
+			}
+			// Flow-pinned: same flow → same queue → same channel (no
+			// cross-channel reorder); non-IP falls back to round-robin.
+			idx := n - 1
+			if flow, ok := channel.HashPacketFlow(data); ok {
+				idx = int(flow % uint32(n))
+			} else {
+				idx = int(atomic.AddUint64(&rrIndex, 1) % uint64(n))
+			}
+			select {
+			case queues[idx] <- data:
+			case <-s.stopCh:
+				return
 			}
 		}
 	}
@@ -790,8 +865,8 @@ func (s *Server) acceptLoop(listener net.Listener) {
 func (s *Server) handleConnection(netConn net.Conn) {
 	if tc, ok := netConn.(*net.TCPConn); ok {
 		tc.SetNoDelay(true)
-		_ = tc.SetReadBuffer(2 << 20)
-		_ = tc.SetWriteBuffer(2 << 20)
+		_ = tc.SetReadBuffer(256 << 10)
+		_ = tc.SetWriteBuffer(256 << 10)
 	}
 
 	sshConn, chans, reqs, err := ssh.NewServerConn(netConn, s.config)
@@ -808,16 +883,17 @@ func (s *Server) handleConnection(netConn net.Conn) {
 		channels: make(map[uint16]ssh.Channel),
 		types:    make(map[uint16]string),
 		// Per-client download queue (video path):4096 →8192 packets.
-		writeCh: make(chan []byte, 8192),
-		stopCh:  make(chan struct{}),
-		isVPN:   s.vpnUsers[sshConn.User()],
+		writeCh:  make(chan []byte, 64),
+		stopCh:   make(chan struct{}),
+		dispStop: make(chan struct{}),
+		isVPN:    s.vpnUsers[sshConn.User()],
 	}
 
 	s.mu.Lock()
 	s.clients[sshConn.RemoteAddr().String()] = client
 	s.mu.Unlock()
 
-	go s.clientWriter(client)
+	go s.clientDispatcher(client)
 
 	defer func() {
 		s.mu.Lock()
@@ -986,20 +1062,30 @@ func (s *Server) GetClientCount() int {
 	return len(s.clients)
 }
 
-// RequestSpeedtest opens a "speedtest-ctrl" channel to the first VPN client
+// Drop accessors for /stats (monotonic; caller diffs or reads absolute).
+func (s *Server) DropFromTUN() uint64 { return s.dropFromTUN.Load() }
+func (s *Server) DropWriteCh() uint64 { return s.dropWriteCh.Load() }
+func (s *Server) DropQ() uint64       { return s.dropQ.Load() }
+
+// DepthFromTUN = current backlog in the download ingress queue (bufferbloat gauge).
+func (s *Server) DepthFromTUN() int { return len(s.fromTUN) }
+
+// RequestSpeedtest opens a "speedtest-ctrl" channel to a VPN client
 // (payload = JSON request in ExtraData) and reads its JSON reply until EOF.
 // Client runs the actual TCP test against the speedtest listener.
+// Each TCP connection is a separate ssh.ServerConn; the speedtest handler
+// may only be registered on some of them — try every VPN conn until one
+// accepts the channel type.
 func (s *Server) RequestSpeedtest(payload []byte, timeout time.Duration) ([]byte, error) {
 	s.mu.RLock()
-	var target *ClientSession
+	var targets []*ClientSession
 	for _, c := range s.clients {
 		if c.isVPN && c.conn != nil {
-			target = c
-			break
+			targets = append(targets, c)
 		}
 	}
 	s.mu.RUnlock()
-	if target == nil {
+	if len(targets) == 0 {
 		return nil, fmt.Errorf("no VPN client connected")
 	}
 
@@ -1007,31 +1093,46 @@ func (s *Server) RequestSpeedtest(payload []byte, timeout time.Duration) ([]byte
 		data []byte
 		err  error
 	}
-	done := make(chan res, 1)
-	go func() {
-		conn, reqs, err := target.conn.OpenChannel("speedtest-ctrl", payload)
-		if err != nil {
-			done <- res{nil, fmt.Errorf("open speedtest channel: %w", err)}
-			return
-		}
-		go ssh.DiscardRequests(reqs)
-		defer conn.Close()
-		data, err := io.ReadAll(conn)
-		done <- res{data, err}
-	}()
+	var lastErr error
+	for i, target := range targets {
+		done := make(chan res, 1)
+		go func(conn *ssh.ServerConn) {
+			ch, reqs, err := conn.OpenChannel("speedtest-ctrl", payload)
+			if err != nil {
+				done <- res{nil, fmt.Errorf("open speedtest channel: %w", err)}
+				return
+			}
+			go ssh.DiscardRequests(reqs)
+			defer ch.Close()
+			data, err := io.ReadAll(ch)
+			done <- res{data, err}
+		}(target.conn)
 
-	select {
-	case r := <-done:
-		if r.err != nil {
-			return nil, r.err
+		select {
+		case r := <-done:
+			if r.err != nil {
+				lastErr = r.err
+				s.logger.Warn("speedtest-ctrl try failed",
+					zap.Int("i", i), zap.String("addr", target.conn.RemoteAddr().String()),
+					zap.Error(r.err))
+				continue // unknown channel type on this conn — try next
+			}
+			if len(r.data) == 0 {
+				lastErr = fmt.Errorf("empty speedtest reply")
+				continue
+			}
+			s.logger.Info("speedtest-ctrl ok", zap.Int("i", i),
+				zap.String("addr", target.conn.RemoteAddr().String()),
+				zap.Int("bytes", len(r.data)))
+			return r.data, nil
+		case <-time.After(timeout):
+			return nil, fmt.Errorf("speedtest request timeout")
 		}
-		if len(r.data) == 0 {
-			return nil, fmt.Errorf("empty speedtest reply")
-		}
-		return r.data, nil
-	case <-time.After(timeout):
-		return nil, fmt.Errorf("speedtest request timeout")
 	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no VPN client accepted speedtest-ctrl")
+	}
+	return nil, lastErr
 }
 
 func (s *Server) WaitForShutdown(timeout time.Duration) error {

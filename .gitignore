@@ -42,3 +42,4 @@ tmp/
 /client-linux/
 /client-windows/
 /*.tar.gz
+!vendor/golang.org/x/crypto/ssh/channel.go

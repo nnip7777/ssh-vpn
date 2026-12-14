@@ -110,10 +110,40 @@ func (t *Interface) configure(cfg Config) error {
 		}
 	}
 
+	// Small kernel TX queue: default 500 pkt ≈ 750KB of bufferbloat on the
+	// download path (inner RTT was ~1.5s). 50 pkt ≈ 75KB keeps delay low;
+	// the kernel TUN queue is the last AQM point before userspace.
+	if err := t.setTxQLen(50); err != nil {
+		t.logger.Warn("failed to set txqueuelen", zap.Error(err))
+	}
+
 	if err := t.setUp(sockfd); err != nil {
 		return err
 	}
 
+	return nil
+}
+
+func (t *Interface) setTxQLen(n int) error {
+	sockfd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM, 0)
+	if err != nil {
+		return fmt.Errorf("failed to create socket: %w", err)
+	}
+	defer syscall.Close(sockfd)
+
+	type ifreqTxQLen struct {
+		Name [ifnameSize]byte
+		Len  int32
+	}
+	var req ifreqTxQLen
+	copy(req.Name[:], t.name)
+	req.Len = int32(n)
+
+	// SIOCSIFTXQLEN = 0x8943
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(sockfd), 0x8943, uintptr(unsafe.Pointer(&req)))
+	if errno != 0 {
+		return fmt.Errorf("failed to set txqueuelen: %w", errno)
+	}
 	return nil
 }
 

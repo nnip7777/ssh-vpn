@@ -355,6 +355,7 @@ func (c *Client) handleSpeedtestCtrl(nc ssh.NewChannel) {
 		Target string `json:"target"`
 		Conns  int    `json:"conns"`
 		Bytes  uint64 `json:"bytes"`
+		Dir    string `json:"dir"` // "" | "down" | "up"
 	}
 	if err := json.Unmarshal(nc.ExtraData(), &p); err != nil {
 		_ = nc.Reject(ssh.ConnectionFailed, "bad payload")
@@ -378,14 +379,24 @@ func (c *Client) handleSpeedtestCtrl(nc ssh.NewChannel) {
 		host = "10.8.0.1" // server TUN addr — traffic goes through the VPN
 	}
 	target := fmt.Sprintf("%s:%d", host, speedtestPort)
-	down, up := speedtest.Run(target, p.Conns, p.Bytes)
-	out, _ := json.Marshal(map[string]any{
+	down, up := speedtest.Run(target, p.Conns, p.Bytes, p.Dir)
+	out := map[string]any{
 		"target": p.Target,
 		"conns":  p.Conns,
+		"dir":    p.Dir,
 		"down":   down,
 		"up":     up,
-	})
-	_, _ = ch.Write(out)
+	}
+	// Client-side drops explain wire≫payload (packets lost after SSH recv).
+	if c.tunnel != nil {
+		di, do := c.tunnel.GetDropped()
+		dq, dt := c.tunnel.GetDropDetails()
+		out["drops"] = map[string]uint64{
+			"tun_in": di, "tun_out": do, "queue": dq, "tun_write": dt,
+		}
+	}
+	buf, _ := json.Marshal(out)
+	_, _ = ch.Write(buf)
 }
 
 func (c *Client) Connect() error {
@@ -528,6 +539,11 @@ func (c *Client) dialExtra(port int, useTLS bool) (*extraConn, error) {
 	if err := transport.Connect(); err != nil {
 		c.logger.Warn("failed to connect to extra port", zap.Error(err))
 		return nil, err
+	}
+	// Same speedtest hook as main — server may open speedtest-ctrl on ANY
+	// of the N TCP connections (it does not know which is "main").
+	if sc := transport.GetConnection(); sc != nil {
+		go c.serveSpeedtestCtrl(sc)
 	}
 	if useTLS && c.config.Client.TLSFingerprint == "" {
 		if fp := transport.TLSFingerprint(); fp != "" {
@@ -1119,6 +1135,9 @@ func (c *Client) reconnectEx(closeExtras, refreshRoutes bool, dialPort int) {
 				return
 			}
 			continue
+		}
+		if sc := transport.GetConnection(); sc != nil {
+			go c.serveSpeedtestCtrl(sc)
 		}
 		c.negotiateTLS(transport)
 

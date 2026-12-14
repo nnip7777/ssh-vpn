@@ -289,6 +289,7 @@ func startControlHTTP(server *ssh.Server, logger *zap.Logger) {
 			Target string `json:"target"`
 			Conns  int    `json:"conns"`
 			Bytes  uint64 `json:"bytes"`
+			Dir    string `json:"dir"` // "" | "down" | "up"
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		if body.Target == "" {
@@ -301,7 +302,7 @@ func startControlHTTP(server *ssh.Server, logger *zap.Logger) {
 			body.Bytes = 16 << 20
 		}
 		payload, _ := json.Marshal(body)
-		resp, err := server.RequestSpeedtest(payload, 90*time.Second)
+		resp, err := server.RequestSpeedtest(payload, 300*time.Second)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
@@ -311,6 +312,10 @@ func startControlHTTP(server *ssh.Server, logger *zap.Logger) {
 	})
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "ok clients=%d\n", server.GetClientCount())
+	})
+	mux.HandleFunc("/stats", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "drop_from_tun=%d drop_write_ch=%d drop_q=%d depth_from_tun=%d\n",
+			server.DropFromTUN(), server.DropWriteCh(), server.DropQ(), server.DepthFromTUN())
 	})
 	addr := "127.0.0.1:9091"
 	logger.Info("control HTTP", zap.String("addr", addr))
