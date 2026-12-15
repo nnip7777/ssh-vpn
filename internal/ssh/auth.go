@@ -160,16 +160,15 @@ func NewSSHServerConfig(cfg *ServerConfig, logger *zap.Logger) (*ssh.ServerConfi
 		MaxAuthTries:  cfg.MaxAuthTries,
 		ServerVersion: "SSH-2.0-OpenSSH_8.9",
 	}
-	// Test mode: encryption=none isolates channel balancing/framing cost.
-	// Only for controlled benchmarks — never for production traffic.
-	// Server PINS the cipher under test; client offers a compatible list.
-	if ciphers := cipherList(cfg.Encryption); ciphers != nil {
+	// Benchmark modes: none offers [none,aes] so an old aes client can still
+	// connect once, fetch config (encryption:none), reconnect → negotiates none.
+	// aes/chacha pin exactly one cipher.
+	if cfg.Encryption == "none" {
+		sshConfig.Ciphers = []string{"none", "aes256-gcm@openssh.com"}
+		logger.Warn("SSH cipher offer: none+aes (benchmark)")
+	} else if ciphers := cipherList(cfg.Encryption); ciphers != nil {
 		sshConfig.Ciphers = ciphers
-		if cfg.Encryption == "none" {
-			logger.Warn("SSH encryption DISABLED (none cipher) — benchmark mode only")
-		} else {
-			logger.Info("SSH cipher pinned", zap.String("cipher", cfg.Encryption))
-		}
+		logger.Info("SSH cipher pinned", zap.String("cipher", cfg.Encryption))
 	}
 
 	sshConfig.AddHostKey(hostKey)
