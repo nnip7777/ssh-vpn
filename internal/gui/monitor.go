@@ -108,15 +108,13 @@ func (a *App) createMonitorTab() fyne.CanvasObject {
 }
 
 func (a *App) monitorLoop(m *monitorUI) {
+	// Runs for the app lifetime — survives Disconnect→Connect (stopping it
+	// on client-stop left the gauge frozen after reconnect). refreshMonitor
+	// already handles c==nil / not connected by zeroing the bars.
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
-	for {
-		select {
-		case <-a.monStopCh:
-			return
-		case <-ticker.C:
-			a.refreshMonitor(m)
-		}
+	for range ticker.C {
+		a.refreshMonitor(m)
 	}
 }
 

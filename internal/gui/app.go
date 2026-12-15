@@ -32,7 +32,6 @@ type App struct {
 	monTotalIn   *canvas.Text
 	monTotalOut  *canvas.Text
 	monChannels  *canvas.Text
-	monStopCh    chan struct{}
 }
 
 type StatusUpdate struct {
@@ -138,7 +137,6 @@ func (a *App) StartClient() {
 	}
 
 	a.client = c
-	a.monStopCh = make(chan struct{})
 	a.statusCh <- StatusUpdate{Connected: true, Running: true}
 	a.LogSuccess("CONNECT", "Client", "Client started successfully")
 	a.logger.Info("client started")
@@ -150,11 +148,6 @@ func (a *App) StopClient() {
 	}
 
 	a.LogInfo("DISCONNECT", "Client", "Stopping client...")
-
-	if a.monStopCh != nil {
-		close(a.monStopCh)
-		a.monStopCh = nil
-	}
 
 	a.client.Stop()
 	a.client = nil
