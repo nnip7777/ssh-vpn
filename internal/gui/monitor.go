@@ -26,6 +26,7 @@ type monitorUI struct {
 	sparkLabel    *canvas.Text
 	statsLabel    *canvas.Text
 	throttleLabel *canvas.Text
+	encLabel      *canvas.Text
 	prevTotal     uint64
 	prevTime      time.Time
 	sparkData     [sparklineLen]float64
@@ -64,6 +65,7 @@ func (a *App) createMonitorTab() fyne.CanvasObject {
 		sparkLabel:    canvas.NewText("0 B/s", neonGreen),
 		statsLabel:    canvas.NewText("ERR:0  RETR:0  DROP_IN:0  DROP_OUT:0", neonGreen),
 		throttleLabel: canvas.NewText("THROTTLE: NONE", neonGreen),
+		encLabel:      canvas.NewText("", neonGreen),
 		prevTime:      time.Now(),
 		prevErr:       make(map[string]uint64),
 		prevProblem:   make(map[string]string),
@@ -80,6 +82,20 @@ func (a *App) createMonitorTab() fyne.CanvasObject {
 	m.statsLabel.TextStyle = fyne.TextStyle{Bold: true, Monospace: true}
 	m.throttleLabel.TextSize = 11
 	m.throttleLabel.TextStyle = fyne.TextStyle{Bold: true, Monospace: true}
+	// Encryption banner: big, top of monitor — impossible to miss.
+	m.encLabel.TextSize = 18
+	m.encLabel.TextStyle = fyne.TextStyle{Bold: true}
+	{
+		enc := a.config.Security.Encryption
+		switch enc {
+		case "", "none":
+			m.encLabel.Text = "⚠ ШИФРОВАНИЕ ВЫКЛ"
+			m.encLabel.Color = dangerRed
+		default:
+			m.encLabel.Text = "🔐 " + enc
+			m.encLabel.Color = neonGreen
+		}
+	}
 
 	barRow := container.NewGridWithColumns(2,
 		container.NewHBox(m.readLabel, m.readBar),
@@ -101,7 +117,7 @@ func (a *App) createMonitorTab() fyne.CanvasObject {
 	go a.monitorLoop(m)
 
 	return container.NewBorder(
-		container.NewVBox(barRow, sparkRow, m.statsLabel, m.throttleLabel, colHeader),
+		container.NewVBox(m.encLabel, barRow, sparkRow, m.statsLabel, m.throttleLabel, colHeader),
 		nil, nil, nil,
 		m.channelList,
 	)
@@ -134,6 +150,18 @@ func (a *App) refreshMonitor(m *monitorUI) {
 		m.throttleLabel.Text = "THROTTLE: NONE"
 		m.throttleLabel.Color = neonGreen
 		m.throttleLabel.Refresh()
+		// keep encryption banner accurate even when disconnected
+		{
+			enc := a.config.Security.Encryption
+			if enc == "" || enc == "none" {
+				m.encLabel.Text = "⚠ ШИФРОВАНИЕ ВЫКЛ"
+				m.encLabel.Color = dangerRed
+			} else {
+				m.encLabel.Text = "🔐 " + enc
+				m.encLabel.Color = neonGreen
+			}
+			m.encLabel.Refresh()
+		}
 		m.channelList.Objects = nil
 		m.channelList.Refresh()
 		if a.monTotalIn != nil {
