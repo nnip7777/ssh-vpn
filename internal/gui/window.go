@@ -88,7 +88,7 @@ func (a *App) statusUpdater() {
 						a.errStatus.Color = dangerRed
 						a.errStatus.Refresh()
 					}
-					dialog.ShowError(fmt.Errorf("%s", s.Error), a.mainWin)
+					showErrorCopyable(a.mainWin, "Ошибка", fmt.Errorf("%s", s.Error))
 				case s.Notice != "":
 					msg := s.Notice
 					if len(msg) > 90 {
@@ -351,6 +351,19 @@ func (a *App) createHelpDashboard() fyne.CanvasObject {
 	)
 }
 
+// showErrorCopyable shows err in a dialog whose message is a selectable
+// Entry (fyne's ShowError text cannot be selected/copied).
+func showErrorCopyable(parent fyne.Window, title string, err error) {
+	msg := err.Error()
+	e := widget.NewEntry()
+	e.SetText(msg)
+	e.MultiLine = true
+	e.Wrapping = fyne.TextWrapBreak
+	e.SetMinRowsVisible(3)
+	e.Disabled() // selectable but not editable
+	dialog.ShowCustom(title, "Close", e, parent)
+}
+
 func joinInts(v []int) string {
 	parts := make([]string, 0, len(v))
 	for _, x := range v {
@@ -496,7 +509,7 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 	var fetchBtn *widget.Button
 	fetchBtn = widget.NewButton("Конфиг с сервера", func() {
 		if a.client == nil || !a.client.IsRunning() {
-			dialog.ShowError(fmt.Errorf("not connected — connect first"), a.mainWin)
+			showErrorCopyable(a.mainWin, "Ошибка", fmt.Errorf("not connected — connect first"))
 			return
 		}
 		fetchBtn.Disable()
@@ -505,7 +518,7 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 			{
 				fetchBtn.Enable()
 				if err != nil {
-					dialog.ShowError(fmt.Errorf("fetch config: %w", err), a.mainWin)
+					showErrorCopyable(a.mainWin, "Конфиг с сервера", fmt.Errorf("fetch config: %w", err))
 					return
 				}
 				// Merge remote config into local: tuning + channels + security + ports.
@@ -518,7 +531,7 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 					Tuning     *config.TuningConfig   `json:"tuning"`
 				}
 				if err := json.Unmarshal(data, &remote); err != nil {
-					dialog.ShowError(fmt.Errorf("parse remote config: %w", err), a.mainWin)
+					showErrorCopyable(a.mainWin, "Конфиг с сервера", fmt.Errorf("parse remote config: %w", err))
 					return
 				}
 				if len(remote.ExtraPorts) > 0 {
@@ -546,7 +559,7 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 				}
 				if a.configPath != "" {
 					if err := config.Save(a.configPath, a.config); err != nil {
-						dialog.ShowError(fmt.Errorf("save client.yaml: %w", err), a.mainWin)
+						showErrorCopyable(a.mainWin, "Сохранение", fmt.Errorf("save client.yaml: %w", err))
 						return
 					}
 				}
@@ -668,7 +681,7 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 
 		if a.configPath != "" {
 			if err := config.Save(a.configPath, a.config); err != nil {
-				dialog.ShowError(fmt.Errorf("save client.yaml: %w", err), a.mainWin)
+				showErrorCopyable(a.mainWin, "Сохранение", fmt.Errorf("save client.yaml: %w", err))
 				return
 			}
 		}
