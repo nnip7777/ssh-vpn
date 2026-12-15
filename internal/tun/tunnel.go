@@ -44,6 +44,7 @@ type Tunnel struct {
 
 	toChannels   chan []byte
 	fromChannels chan []byte
+	dlQ          int // download queue depth (for worker split)
 
 	droppedIn  uint64 // local TUN → tunnel queue full (upload)
 	droppedOut uint64 // tunnel → channel write errors (upload)
@@ -56,13 +57,20 @@ type Tunnel struct {
 // a ~1s path hiccup at8 Mbit ≈1 MB ≈700 packets —16k slots absorb bursts
 // after a dip without dropping (player keeps getting fed from the queue).
 const (
-	downloadQueueDepth = 128
-	uploadQueueDepth   = 2048
+	downloadQueueDepth = 32
+	uploadQueueDepth   = 512
 )
 
 // NewTunnel takes a channel.Provider — *channel.Set (desktop: main +
 // extra-port + TLS transports) or a bare *channel.Manager (mobile).
-func NewTunnel(iface *Interface, channels channel.Provider, compressor compress.Compressor, mtu int, logger *zap.Logger) *Tunnel {
+// dlQ/ulQ = download/upload queue depths (0 = built-in default).
+func NewTunnel(iface *Interface, channels channel.Provider, compressor compress.Compressor, mtu int, dlQ, ulQ int, logger *zap.Logger) *Tunnel {
+	if dlQ <= 0 {
+		dlQ = downloadQueueDepth
+	}
+	if ulQ <= 0 {
+		ulQ = uploadQueueDepth
+	}
 	bal := balancer.NewBalancer(channels, balancer.StrategyWeightedRoundRobin, logger)
 	return &Tunnel{
 		iface:        iface,
@@ -72,8 +80,9 @@ func NewTunnel(iface *Interface, channels channel.Provider, compressor compress.
 		mtu:          mtu,
 		logger:       logger,
 		stopCh:       make(chan struct{}),
-		toChannels:   make(chan []byte, uploadQueueDepth),
-		fromChannels: make(chan []byte, downloadQueueDepth),
+		toChannels:   make(chan []byte, ulQ),
+		fromChannels: make(chan []byte, dlQ),
+		dlQ:          dlQ,
 	}
 }
 
@@ -158,7 +167,7 @@ func (t *Tunnel) writeToTUN() {
 	const workers = 4
 	queues := make([]chan []byte, workers)
 	for i := range queues {
-		queues[i] = make(chan []byte, downloadQueueDepth/workers)
+		queues[i] = make(chan []byte, t.dlQ/workers)
 		go t.tunWriter(queues[i])
 	}
 
@@ -177,8 +186,8 @@ func (t *Tunnel) writeToTUN() {
 			}
 			select {
 			case queues[idx] <- pkt:
-			default:
-				atomic.AddUint64(&t.droppedQueue, 1)
+			case <-t.stopCh:
+				return
 			}
 		}
 	}
@@ -282,10 +291,12 @@ func (t *Tunnel) readFromChannel(ch *channel.Channel) {
 		pkt := make([]byte, n)
 		copy(pkt, buf[:n])
 		putBuf(bufp)
+		// Blocking: backpressure to SSH channel window instead of dropping
+		// (drops caused inner-TCP retransmit storms — queue=367 per test).
 		select {
 		case t.fromChannels <- pkt:
-		default:
-			atomic.AddUint64(&t.droppedQueue, 1)
+		case <-t.stopCh:
+			return
 		}
 	}
 }

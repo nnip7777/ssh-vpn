@@ -51,6 +51,7 @@ type Config struct {
 	Peer    string
 	Netmask string
 	MTU     int
+	TxQLen  int // kernel TX queue length (0 = default100)
 }
 
 func New(cfg Config, logger *zap.Logger) (*Interface, error) {
@@ -113,7 +114,11 @@ func (t *Interface) configure(cfg Config) error {
 	// Small kernel TX queue: default 500 pkt ≈ 750KB of bufferbloat on the
 	// download path (inner RTT was ~1.5s). 50 pkt ≈ 75KB keeps delay low;
 	// the kernel TUN queue is the last AQM point before userspace.
-	if err := t.setTxQLen(50); err != nil {
+	txq := cfg.TxQLen
+	if txq <= 0 {
+		txq = 100
+	}
+	if err := t.setTxQLen(txq); err != nil {
 		t.logger.Warn("failed to set txqueuelen", zap.Error(err))
 	}
 

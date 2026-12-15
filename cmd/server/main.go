@@ -69,11 +69,31 @@ func main() {
 		logger.Fatal("failed to create SSH config", zap.Error(err))
 	}
 
+	ssh.ApplyTuning(cfg.TuningOr())
+	// Payload clients pull over "config-req" (Settings → «Конфиг с сервера»).
+	{
+		t := cfg.TuningOr()
+		ssh.SetRemoteConfig(ssh.RemoteConfig{
+			ExtraPorts: cfg.Server.ExtraPorts,
+			TLSPorts:   cfg.Server.TLSPorts,
+			MTU:        cfg.Server.MTU,
+			Channels: &ssh.ChannelsSnapshot{
+				MinRead: cfg.Channels.MinRead, MaxRead: cfg.Channels.MaxRead,
+				MinWrite: cfg.Channels.MinWrite, MaxWrite: cfg.Channels.MaxWrite,
+				ReadRatio: cfg.Channels.ReadRatio, WriteRatio: cfg.Channels.WriteRatio,
+			},
+			Security: &ssh.SecuritySnapshot{
+				Encryption: cfg.Security.Encryption, Compression: cfg.Security.Compression,
+			},
+			Tuning: &t,
+		})
+	}
 	tunIface, err := tun.New(tun.Config{
 		Name:    cfg.Server.TUNName,
 		Addr:    cfg.Server.TUNAddr,
 		Netmask: cfg.Server.TUNNetmask,
 		MTU:     cfg.Server.MTU,
+		TxQLen:  cfg.TuningOr().TxQLen,
 	}, logger)
 	if err != nil {
 		logger.Fatal("failed to create TUN interface", zap.Error(err))
@@ -314,8 +334,9 @@ func startControlHTTP(server *ssh.Server, logger *zap.Logger) {
 		fmt.Fprintf(w, "ok clients=%d\n", server.GetClientCount())
 	})
 	mux.HandleFunc("/stats", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, "drop_from_tun=%d drop_write_ch=%d drop_q=%d depth_from_tun=%d\n",
-			server.DropFromTUN(), server.DropWriteCh(), server.DropQ(), server.DepthFromTUN())
+		avgMs, pkts := server.WriteStats()
+		fmt.Fprintf(w, "drop_from_tun=%d drop_write_ch=%d drop_q=%d depth_from_tun=%d wr_avg_ms=%.2f wr_pkts=%d\n",
+			server.DropFromTUN(), server.DropWriteCh(), server.DropQ(), server.DepthFromTUN(), avgMs, pkts)
 	})
 	addr := "127.0.0.1:9091"
 	logger.Info("control HTTP", zap.String("addr", addr))

@@ -29,6 +29,7 @@ type Config struct {
 	Peer    string
 	Netmask string
 	MTU     int
+	TxQLen  int // accepted for parity; only Linux applies it
 }
 
 func New(cfg Config, logger *zap.Logger) (*Interface, error) {

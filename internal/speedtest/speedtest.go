@@ -29,6 +29,9 @@ func Serve(ln net.Listener) {
 		if err != nil {
 			return
 		}
+		if tc, ok := conn.(*net.TCPConn); ok {
+			tc.SetNoDelay(true)
+		}
 		go handleServer(conn)
 	}
 }
@@ -106,6 +109,9 @@ func runOne(target string, dir uint8, size uint64) Result {
 	if err != nil {
 		res.Err = err.Error()
 		return res // Bytes stays 0 — failed conns must not inflate Mbps
+	}
+	if tc, ok := c.(*net.TCPConn); ok {
+		tc.SetNoDelay(true)
 	}
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(180 * time.Second))

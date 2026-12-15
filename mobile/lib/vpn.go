@@ -15,22 +15,22 @@ import (
 )
 
 type VPNClient struct {
-	config     *config.Config
-	transport  *sshtransport.Transport
-	handshake  *sshtransport.Handshake
-	negotiator *sshtransport.ChannelNegotiator
-	channelMgr *channel.Manager
-	balancer   *balancer.Balancer
-	tunIface   *tun.Interface
-	tunnel     *tun.Tunnel
-	compressor compress.Compressor
-	logger     *zap.Logger
-	mu         sync.RWMutex
-	running    bool
-	status     string
-	onStatus   func(string)
-	onError    func(string)
-	onStats    func(map[string]interface{})
+	config      *config.Config
+	transport   *sshtransport.Transport
+	handshake   *sshtransport.Handshake
+	negotiator  *sshtransport.ChannelNegotiator
+	channelMgr  *channel.Manager
+	balancer    *balancer.Balancer
+	tunIface    *tun.Interface
+	tunnel      *tun.Tunnel
+	compressor  compress.Compressor
+	logger      *zap.Logger
+	mu          sync.RWMutex
+	running     bool
+	status      string
+	onStatus    func(string)
+	onError     func(string)
+	onStats     func(map[string]interface{})
 	refreshStop chan struct{}
 }
 
@@ -92,12 +92,12 @@ func NewVPNClient(cfg *VPNConfig) (*VPNClient, error) {
 			MTU:            cfg.MTU,
 		},
 		Channels: config.ChannelsConfig{
-			MinRead:    cfg.MinRead,
-			MaxRead:    cfg.MaxRead,
-			MinWrite:   cfg.MinWrite,
-			MaxWrite:   cfg.MaxWrite,
-			ReadRatio:  cfg.ReadRatio,
-			WriteRatio: cfg.WriteRatio,
+			MinRead:     cfg.MinRead,
+			MaxRead:     cfg.MaxRead,
+			MinWrite:    cfg.MinWrite,
+			MaxWrite:    cfg.MaxWrite,
+			ReadRatio:   cfg.ReadRatio,
+			WriteRatio:  cfg.WriteRatio,
 			HealthCheck: 5 * time.Second,
 			Timeout:     30 * time.Second,
 		},
@@ -271,7 +271,7 @@ func (v *VPNClient) StartTunnel() error {
 	}
 
 	v.tunIface = tunIface
-	v.tunnel = tun.NewTunnel(tunIface, v.channelMgr, v.compressor, v.config.Client.MTU, v.logger)
+	v.tunnel = tun.NewTunnel(tunIface, v.channelMgr, v.compressor, v.config.Client.MTU, 0, 0, v.logger)
 
 	if err := v.tunnel.Start(); err != nil {
 		v.tunIface.Close()
@@ -390,7 +390,7 @@ func (v *VPNClient) reconnect() {
 		v.balancer = balancer.NewBalancer(v.channelMgr, balancer.StrategyWeightedRoundRobin, v.logger)
 		v.mu.Unlock()
 
-		v.tunnel = tun.NewTunnel(v.tunIface, v.channelMgr, v.compressor, v.config.Client.MTU, v.logger)
+		v.tunnel = tun.NewTunnel(v.tunIface, v.channelMgr, v.compressor, v.config.Client.MTU, 0, 0, v.logger)
 		if err := v.tunnel.Start(); err != nil {
 			v.logger.Error("failed to restart tunnel after reconnect", zap.Error(err))
 			transport.Close()

@@ -19,9 +19,21 @@ const (
 	// sent in a single packet. As per RFC 4253, section 6.1, 32k is also
 	// the minimum.
 	channelMaxPacket = 1 << 15
-	// We follow OpenSSH here.
-	channelWindowSize = 1 * channelMaxPacket // 32KB — minimal bufferbloat
 )
+
+// channelWindowSize is the per-channel receive window (we follow OpenSSH
+// default of 4×32KB = 128KB). Overridable via SetChannelWindowSize so
+// tuning lives in client.yaml — no rebuild needed.
+var channelWindowSize uint32 = 4 * channelMaxPacket
+
+// SetChannelWindowSize overrides the receive window (bytes). Call before
+// opening channels; rounded down to a multiple of channelMaxPacket.
+func SetChannelWindowSize(bytes int) {
+	if bytes < channelMaxPacket {
+		return
+	}
+	channelWindowSize = uint32(bytes - bytes%channelMaxPacket)
+}
 
 // NewChannel represents an incoming request to a channel. It must either be
 // accepted for use by calling Accept, or rejected by calling Reject.

@@ -1,6 +1,7 @@
 package gui
 
 import (
+	"encoding/json"
 	"fmt"
 	"image/color"
 	"net/url"
@@ -444,6 +445,70 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 	}
 	fontEntry.PlaceHolder = "9..24 (default 11)"
 
+	var fetchBtn *widget.Button
+	fetchBtn = widget.NewButton("Конфиг с сервера", func() {
+		if a.client == nil || !a.client.IsRunning() {
+			dialog.ShowError(fmt.Errorf("not connected — connect first"), a.mainWin)
+			return
+		}
+		fetchBtn.Disable()
+		go func() {
+			data, err := a.client.FetchServerConfig()
+			{
+				fetchBtn.Enable()
+				if err != nil {
+					dialog.ShowError(fmt.Errorf("fetch config: %w", err), a.mainWin)
+					return
+				}
+				// Merge remote config into local: tuning + channels + security + ports.
+				var remote struct {
+					ExtraPorts []int                  `json:"extra_ports"`
+					TLSPorts   []int                  `json:"tls_ports"`
+					MTU        int                    `json:"mtu"`
+					Channels   *config.ChannelsConfig `json:"channels"`
+					Security   *config.SecurityConfig `json:"security"`
+					Tuning     *config.TuningConfig   `json:"tuning"`
+				}
+				if err := json.Unmarshal(data, &remote); err != nil {
+					dialog.ShowError(fmt.Errorf("parse remote config: %w", err), a.mainWin)
+					return
+				}
+				if len(remote.ExtraPorts) > 0 {
+					a.config.Client.ExtraPorts = remote.ExtraPorts
+				}
+				if len(remote.TLSPorts) > 0 {
+					a.config.Client.TLSPorts = remote.TLSPorts
+				}
+				if remote.MTU > 0 {
+					a.config.Client.MTU = remote.MTU
+				}
+				if remote.Channels != nil {
+					a.config.Channels.MinRead = remote.Channels.MinRead
+					a.config.Channels.MaxRead = remote.Channels.MaxRead
+					a.config.Channels.MinWrite = remote.Channels.MinWrite
+					a.config.Channels.MaxWrite = remote.Channels.MaxWrite
+					a.config.Channels.ReadRatio = remote.Channels.ReadRatio
+					a.config.Channels.WriteRatio = remote.Channels.WriteRatio
+				}
+				if remote.Security != nil {
+					a.config.Security = *remote.Security
+				}
+				if remote.Tuning != nil {
+					a.config.Tuning = *remote.Tuning
+				}
+				if a.configPath != "" {
+					if err := config.Save(a.configPath, a.config); err != nil {
+						dialog.ShowError(fmt.Errorf("save client.yaml: %w", err), a.mainWin)
+						return
+					}
+				}
+				dialog.ShowInformation("Конфиг с сервера",
+					"Принято и сохранено в client.yaml. Переподключитесь (ReconnectNow), чтобы применить буферы/окна.", a.mainWin)
+			}
+		}()
+	})
+	fetchBtn.Importance = widget.MediumImportance
+
 	saveBtn := widget.NewButton("Save", func() {
 		port, err := strconv.Atoi(portEntry.Text)
 		if err != nil || port <= 0 || port > 65535 {
@@ -610,7 +675,8 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 	scroll := container.NewVScroll(body)
 	scroll.SetMinSize(fyne.NewSize(560, 380))
 
-	return container.NewBorder(nil, nil, nil, saveBtn, scroll)
+	buttons := container.NewHBox(fetchBtn, saveBtn)
+	return container.NewBorder(nil, nil, nil, buttons, scroll)
 }
 
 func (a *App) createHelpTab() fyne.CanvasObject {

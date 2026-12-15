@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math/rand"
 	"net"
 	"sort"
@@ -128,6 +129,7 @@ func New(cfg *config.Config, logger *zap.Logger) (*Client, error) {
 		Peer:    computePeerAddr(cfg.Client.TUNAddr),
 		Netmask: cfg.Client.TUNNetmask,
 		MTU:     cfg.Client.MTU,
+		TxQLen:  cfg.TuningOr().TxQLen,
 	}, logger)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create TUN interface: %w", err)
@@ -136,7 +138,8 @@ func New(cfg *config.Config, logger *zap.Logger) (*Client, error) {
 	chanSet := channel.NewSet(channelMgr)
 	bal := balancer.NewBalancer(chanSet, balancer.StrategyWeightedRoundRobin, logger)
 
-	tunnel := tun.NewTunnel(tunIface, chanSet, comp, cfg.Client.MTU, logger)
+	tunCfg := cfg.TuningOr()
+	tunnel := tun.NewTunnel(tunIface, chanSet, comp, cfg.Client.MTU, tunCfg.DownloadQueue, tunCfg.UploadQueue, logger)
 
 	routeSubnet := fmt.Sprintf("%s/24", cfg.Client.TUNAddr)
 	routeManager := tun.NewRouteManager(
@@ -164,6 +167,7 @@ func New(cfg *config.Config, logger *zap.Logger) (*Client, error) {
 			Peer:    computePeerAddr(cfg.Client.TUNAddr),
 			Netmask: cfg.Client.TUNNetmask,
 			MTU:     cfg.Client.MTU,
+			TxQLen:  cfg.TuningOr().TxQLen,
 		},
 		routeSubnet: routeSubnet,
 	}, nil
@@ -402,6 +406,8 @@ func (c *Client) handleSpeedtestCtrl(nc ssh.NewChannel) {
 func (c *Client) Connect() error {
 	c.mu.Lock()
 
+	// Apply buffer/window tuning from client.yaml before any channel opens.
+	sshtransport.ApplyTuning(c.config.TuningOr())
 	c.rebuildSSHConfig()
 
 	c.logger.Info("connecting to server",
@@ -942,7 +948,8 @@ func (c *Client) Start() error {
 		c.tunIface = tunIface
 		c.routeManager = tun.NewRouteManager(
 			tunIface.Name(), c.routeSubnet, c.config.Client.ServerAddr, c.logger)
-		c.tunnel = tun.NewTunnel(tunIface, c.chanSet, c.compressor, c.config.Client.MTU, c.logger)
+		tc := c.config.TuningOr()
+		c.tunnel = tun.NewTunnel(tunIface, c.chanSet, c.compressor, c.config.Client.MTU, tc.DownloadQueue, tc.UploadQueue, c.logger)
 		c.tunClosed = false
 		c.logger.Info("TUN interface recreated", zap.String("name", tunIface.Name()))
 	}
@@ -1520,4 +1527,31 @@ func computePeerAddr(addr string) string {
 	}
 	parts[3] = 1
 	return parts.String()
+}
+
+// FetchServerConfig opens a "config-req" channel to the server and reads
+// back its RemoteConfig JSON. Returns the raw JSON (caller merges/saves).
+func (c *Client) FetchServerConfig() ([]byte, error) {
+	c.mu.RLock()
+	tr := c.transport
+	c.mu.RUnlock()
+	if tr == nil || !tr.IsConnected() {
+		return nil, fmt.Errorf("not connected")
+	}
+	sc := tr.GetConnection()
+	if sc == nil {
+		return nil, fmt.Errorf("no ssh connection")
+	}
+	ch, reqs, err := sc.OpenChannel("config-req", nil)
+	if err != nil {
+		return nil, fmt.Errorf("open config-req: %w", err)
+	}
+	go ssh.DiscardRequests(reqs)
+	defer ch.Close()
+	// No SetDeadline on ssh.Channel — rely on channel close / server reply.
+	data, err := io.ReadAll(ch)
+	if err != nil && len(data) == 0 {
+		return nil, fmt.Errorf("read config: %w", err)
+	}
+	return data, nil
 }

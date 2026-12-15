@@ -13,6 +13,27 @@ type Config struct {
 	Channels ChannelsConfig `yaml:"channels"`
 	Security SecurityConfig `yaml:"security"`
 	Monitor  MonitorConfig  `yaml:"monitor"`
+	Tuning   TuningConfig   `yaml:"tuning"`
+}
+
+// TuningConfig: buffer/queue sizes — no client rebuild needed, edit yaml
+// or fetch from server (Settings → «Конфиг с сервера»). Zero = built-in default.
+type TuningConfig struct {
+	// SSH channel receive window (per channel). Kernel of the pipe:
+	// too small → Write stalls; too big → bufferbloat. KB units.
+	SSHWindowKB int `yaml:"ssh_window_kb"`
+	// Client download/upload queue depths (tun.Tunnel).
+	DownloadQueue int `yaml:"download_queue"`
+	UploadQueue   int `yaml:"upload_queue"`
+	// Server download ingress queues.
+	FromTUNQueue int `yaml:"from_tun_queue"`
+	WriteChQueue int `yaml:"write_ch_queue"`
+	PerChanQueue int `yaml:"per_chan_queue"`
+	// TCP socket buffers on SSH conns (bytes).
+	TCPReadBuf  int `yaml:"tcp_read_buf"`
+	TCPWriteBuf int `yaml:"tcp_write_buf"`
+	// Kernel TUN txqueuelen (pkts).
+	TxQLen int `yaml:"txqueuelen"`
 }
 
 type ServerConfig struct {
@@ -173,10 +194,55 @@ func DefaultConfig() *Config {
 			Encryption:  "aes256-gcm",
 			Compression: "lz4",
 		},
+		Tuning: TuningConfig{
+			SSHWindowKB:   128,
+			DownloadQueue: 32,
+			UploadQueue:   512,
+			FromTUNQueue:  32,
+			WriteChQueue:  16,
+			PerChanQueue:  16,
+			TCPReadBuf:    256 << 10,
+			TCPWriteBuf:   256 << 10,
+			TxQLen:        100,
+		},
 		Monitor: MonitorConfig{
 			Enabled:    true,
 			ListenAddr: "127.0.0.1",
 			ListenPort: 9090,
 		},
 	}
+}
+
+// TuningOr returns cfg.Tuning with zero fields replaced by DefaultConfig values.
+func (c *Config) TuningOr() TuningConfig {
+	t := c.Tuning
+	d := DefaultConfig().Tuning
+	if t.SSHWindowKB <= 0 {
+		t.SSHWindowKB = d.SSHWindowKB
+	}
+	if t.DownloadQueue <= 0 {
+		t.DownloadQueue = d.DownloadQueue
+	}
+	if t.UploadQueue <= 0 {
+		t.UploadQueue = d.UploadQueue
+	}
+	if t.FromTUNQueue <= 0 {
+		t.FromTUNQueue = d.FromTUNQueue
+	}
+	if t.WriteChQueue <= 0 {
+		t.WriteChQueue = d.WriteChQueue
+	}
+	if t.PerChanQueue <= 0 {
+		t.PerChanQueue = d.PerChanQueue
+	}
+	if t.TCPReadBuf <= 0 {
+		t.TCPReadBuf = d.TCPReadBuf
+	}
+	if t.TCPWriteBuf <= 0 {
+		t.TCPWriteBuf = d.TCPWriteBuf
+	}
+	if t.TxQLen <= 0 {
+		t.TxQLen = d.TxQLen
+	}
+	return t
 }

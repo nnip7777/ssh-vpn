@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -18,12 +19,43 @@ import (
 	"time"
 
 	"github.com/nnip7777/ssh-vpn/internal/channel"
+	"github.com/nnip7777/ssh-vpn/internal/config"
 	"github.com/nnip7777/ssh-vpn/internal/protocol"
 	"github.com/nnip7777/ssh-vpn/internal/tun"
 	utls "github.com/refraction-networking/utls"
 	"go.uber.org/zap"
 	"golang.org/x/crypto/ssh"
 )
+
+// tuning holds runtime buffer sizes from config (0 = defaults applied at
+// NewServer / dial time). Set once at startup via ApplyTuning.
+var tuning = struct {
+	fromTUN, writeCh, perChan int
+	tcpRd, tcpWr              int
+}{fromTUN: 32, writeCh: 16, perChan: 16, tcpRd: 256 << 10, tcpWr: 256 << 10}
+
+// ApplyTuning sets buffer sizes from config.Tuning (call once at startup).
+func ApplyTuning(t config.TuningConfig) {
+	if t.FromTUNQueue > 0 {
+		tuning.fromTUN = t.FromTUNQueue
+	}
+	if t.WriteChQueue > 0 {
+		tuning.writeCh = t.WriteChQueue
+	}
+	if t.PerChanQueue > 0 {
+		tuning.perChan = t.PerChanQueue
+	}
+	if t.TCPReadBuf > 0 {
+		tuning.tcpRd = t.TCPReadBuf
+	}
+	if t.TCPWriteBuf > 0 {
+		tuning.tcpWr = t.TCPWriteBuf
+	}
+	// SSH channel window (vendor var) — must be set before channels open.
+	if t.SSHWindowKB > 0 {
+		ssh.SetChannelWindowSize(t.SSHWindowKB << 10)
+	}
+}
 
 var serverBufPool = sync.Pool{
 	New: func() interface{} {
@@ -145,8 +177,8 @@ func (t *Transport) Connect() error {
 		tc.SetKeepAlivePeriod(30 * time.Second)
 		// Kernel socket buffers:2MB each way — after a path dip the SSH
 		// stream restarts from a full window instead of slow-start from tiny.
-		_ = tc.SetReadBuffer(256 << 10)
-		_ = tc.SetWriteBuffer(256 << 10)
+		_ = tc.SetReadBuffer(tuning.tcpRd)
+		_ = tc.SetWriteBuffer(tuning.tcpWr)
 	}
 
 	sshTarget := t.serverAddr
@@ -426,6 +458,9 @@ type Server struct {
 	dropFromTUN atomic.Uint64 // fromTUN overflow
 	dropWriteCh atomic.Uint64 // per-client writeCh overflow
 	dropQ       atomic.Uint64 // per-channel queue overflow
+	// DownloadWriter timing: total blocked in ch.Write vs packets written.
+	wrNanos atomic.Uint64 // nanoseconds blocked in ch.Write
+	wrPkts  atomic.Uint64 // packets written
 	// F: optional SSH-over-TLS listeners (several ports), enabled/disabled
 	// at runtime (hot reload of server.yaml — no server restart).
 	tlsMu        sync.Mutex
@@ -470,8 +505,8 @@ func NewServer(addr string, config *ssh.ServerConfig, manager *channel.Manager, 
 		logger:   logger,
 		// fromTUN = download broadcast (internet → clients); deeper queue
 		// absorbs post-stall bursts so video keeps a full writeCh.
-		toTUN:    make(chan []byte, 256),
-		fromTUN:  make(chan []byte, 128),
+		toTUN:    make(chan []byte, 64),
+		fromTUN:  make(chan []byte, tuning.fromTUN),
 		stopCh:   make(chan struct{}),
 		vpnUsers: users,
 	}, nil
@@ -732,7 +767,10 @@ func (s *Server) downloadWriter(ch ssh.Channel, q <-chan []byte, done chan<- str
 		binary.BigEndian.PutUint32(framed[4:8], uint32(time.Now().UnixNano()))
 		binary.BigEndian.PutUint32(framed[8:12], uint32(len(data)))
 		copy(framed[protocol.HeaderSize:], data)
+		t0 := time.Now()
 		_, err := ch.Write(framed)
+		s.wrNanos.Add(uint64(time.Since(t0)))
+		s.wrPkts.Add(1)
 		framePool.Put(bufp)
 		if err != nil {
 			// Channel dead — drop remaining queue, exit.
@@ -800,7 +838,7 @@ func (s *Server) clientDispatcher(client *ClientSession) {
 				stopWriters()
 				client.mu.RLock()
 				for _, ch := range client.readChs {
-					q := make(chan []byte, 32)
+					q := make(chan []byte, tuning.perChan)
 					done := make(chan struct{})
 					go s.downloadWriter(ch, q, done)
 					queues = append(queues, q)
@@ -865,8 +903,8 @@ func (s *Server) acceptLoop(listener net.Listener) {
 func (s *Server) handleConnection(netConn net.Conn) {
 	if tc, ok := netConn.(*net.TCPConn); ok {
 		tc.SetNoDelay(true)
-		_ = tc.SetReadBuffer(256 << 10)
-		_ = tc.SetWriteBuffer(256 << 10)
+		_ = tc.SetReadBuffer(tuning.tcpRd)
+		_ = tc.SetWriteBuffer(tuning.tcpWr)
 	}
 
 	sshConn, chans, reqs, err := ssh.NewServerConn(netConn, s.config)
@@ -883,7 +921,7 @@ func (s *Server) handleConnection(netConn net.Conn) {
 		channels: make(map[uint16]ssh.Channel),
 		types:    make(map[uint16]string),
 		// Per-client download queue (video path):4096 →8192 packets.
-		writeCh:  make(chan []byte, 64),
+		writeCh:  make(chan []byte, tuning.writeCh),
 		stopCh:   make(chan struct{}),
 		dispStop: make(chan struct{}),
 		isVPN:    s.vpnUsers[sshConn.User()],
@@ -976,9 +1014,59 @@ func (s *Server) handleChannel(client *ClientSession, newChan ssh.NewChannel) {
 		}
 	}()
 
-	if channelType == "vpn-write" {
+	switch channelType {
+	case "vpn-write":
 		go s.handleChannelData(client, id, ch)
+	case "config-req":
+		// Client pulls remote config (tuning/ports/channels) over SSH.
+		go s.handleConfigReq(ch)
 	}
+}
+
+// RemoteConfig is what the server pushes to clients over "config-req".
+// JSON so the client can merge it into client.yaml without a rebuild.
+type RemoteConfig struct {
+	ExtraPorts []int                `json:"extra_ports,omitempty"`
+	TLSPorts   []int                `json:"tls_ports,omitempty"`
+	MTU        int                  `json:"mtu,omitempty"`
+	Channels   *ChannelsSnapshot    `json:"channels,omitempty"`
+	Security   *SecuritySnapshot    `json:"security,omitempty"`
+	Tuning     *config.TuningConfig `json:"tuning,omitempty"`
+}
+
+type ChannelsSnapshot struct {
+	MinRead    int     `yaml:"min_read" json:"min_read"`
+	MaxRead    int     `yaml:"max_read" json:"max_read"`
+	MinWrite   int     `yaml:"min_write" json:"min_write"`
+	MaxWrite   int     `yaml:"max_write" json:"max_write"`
+	ReadRatio  float64 `yaml:"read_ratio" json:"read_ratio"`
+	WriteRatio float64 `yaml:"write_ratio" json:"write_ratio"`
+}
+
+type SecuritySnapshot struct {
+	Encryption  string `yaml:"encryption" json:"encryption"`
+	Compression string `yaml:"compression" json:"compression"`
+}
+
+// remoteConfig payload — set once at startup from the loaded server config.
+var remoteConfigPayload []byte
+
+// SetRemoteConfig builds the JSON payload clients pull via config-req.
+func SetRemoteConfig(rc RemoteConfig) {
+	b, err := json.Marshal(rc)
+	if err != nil {
+		return
+	}
+	remoteConfigPayload = b
+}
+
+func (s *Server) handleConfigReq(ch ssh.Channel) {
+	defer ch.Close()
+	if len(remoteConfigPayload) == 0 {
+		ch.Write([]byte(`{"error":"not configured"}`))
+		return
+	}
+	ch.Write(remoteConfigPayload)
 }
 
 func (s *Server) handleRequest(client *ClientSession, channelID uint16, req *ssh.Request) {
@@ -1069,6 +1157,15 @@ func (s *Server) DropQ() uint64       { return s.dropQ.Load() }
 
 // DepthFromTUN = current backlog in the download ingress queue (bufferbloat gauge).
 func (s *Server) DepthFromTUN() int { return len(s.fromTUN) }
+
+// WriteStats returns avg milliseconds blocked in ch.Write and packet count.
+func (s *Server) WriteStats() (avgMs float64, pkts uint64) {
+	n := s.wrPkts.Load()
+	if n == 0 {
+		return 0, 0
+	}
+	return float64(s.wrNanos.Load()) / float64(n) / 1e6, n
+}
 
 // RequestSpeedtest opens a "speedtest-ctrl" channel to a VPN client
 // (payload = JSON request in ExtraData) and reads its JSON reply until EOF.
