@@ -335,8 +335,13 @@ func startControlHTTP(server *ssh.Server, logger *zap.Logger) {
 	})
 	mux.HandleFunc("/stats", func(w http.ResponseWriter, r *http.Request) {
 		avgMs, pkts := server.WriteStats()
-		fmt.Fprintf(w, "drop_from_tun=%d drop_write_ch=%d drop_q=%d depth_from_tun=%d wr_avg_ms=%.2f wr_pkts=%d\n",
-			server.DropFromTUN(), server.DropWriteCh(), server.DropQ(), server.DepthFromTUN(), avgMs, pkts)
+		bcastMs, dispMs, bpkts, dpkts := server.StageStats()
+		depths := server.QueueDepths()
+		fmt.Fprintf(w, "drop_from_tun=%d drop_write_ch=%d drop_q=%d wr_avg_ms=%.2f wr_pkts=%d bcast_ms=%.3f bcast_pkts=%d disp_ms=%.3f disp_pkts=%d\n",
+			server.DropFromTUN(), server.DropWriteCh(), server.DropQ(), avgMs, pkts, bcastMs, bpkts, dispMs, dpkts)
+		for k, v := range depths {
+			fmt.Fprintf(w, "depth_%s=%d\n", k, v)
+		}
 	})
 	addr := "127.0.0.1:9091"
 	logger.Info("control HTTP", zap.String("addr", addr))

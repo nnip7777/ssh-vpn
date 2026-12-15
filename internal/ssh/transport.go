@@ -446,7 +446,11 @@ type Server struct {
 	tunIface       *tun.Interface
 	clients        map[string]*ClientSession
 	mu             sync.RWMutex
-	logger         *zap.Logger
+	// dlGroups = client IP → download-capable sessions (stable order).
+	// Rebuilt under mu at session/channel membership changes; read by
+	// BroadcastToClients. See hasRead on ClientSession.
+	dlGroups map[string][]*ClientSession
+	logger   *zap.Logger
 	toTUN          chan []byte
 	fromTUN        chan []byte
 	stopCh         chan struct{}
@@ -461,6 +465,11 @@ type Server struct {
 	// DownloadWriter timing: total blocked in ch.Write vs packets written.
 	wrNanos atomic.Uint64 // nanoseconds blocked in ch.Write
 	wrPkts  atomic.Uint64 // packets written
+	// Per-stage drain timing (ns) + counts — find which stage is slow.
+	bcastNanos atomic.Uint64 // BroadcastToClients: fromTUN recv → writeCh send
+	bcastPkts  atomic.Uint64
+	dispNanos  atomic.Uint64 // dispatcher: writeCh recv → queue send
+	dispPkts   atomic.Uint64
 	// F: optional SSH-over-TLS listeners (several ports), enabled/disabled
 	// at runtime (hot reload of server.yaml — no server restart).
 	tlsMu        sync.Mutex
@@ -478,6 +487,13 @@ type ClientSession struct {
 	channelsVer int
 	isVPN       bool
 	mu          sync.RWMutex
+	// addr = RemoteAddr (ip:port): stable sort key for IP-group ordering.
+	addr string
+	// hasRead = session holds a vpn-read channel (download-capable).
+	// Broadcast sends one copy per client IP across these sessions only —
+	// sending to EVERY session made one device with N R-connections
+	// receive N copies of each packet (×4 wire waste, TCP dropped dups).
+	hasRead atomic.Bool
 	// Parallel download: dispatcher hashes flow → per-channel queue; each
 	// channel has its own writer so a blocked SSH window only stalls that
 	// channel's flows (not head-of-line across all of them).
@@ -727,22 +743,63 @@ func (s *Server) writeToTUN() {
 	}
 }
 
+// rebuildDLGroupsLocked recomputes client IP → download-capable sessions.
+// Each slice is sorted by session addr so flow-hash picks stay sticky
+// across rebuilds. Call with s.mu held for writing.
+func (s *Server) rebuildDLGroupsLocked() {
+	g := make(map[string][]*ClientSession, len(s.clients))
+	for addr, c := range s.clients {
+		if !c.hasRead.Load() {
+			continue
+		}
+		ip, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			ip = addr
+		}
+		g[ip] = append(g[ip], c)
+	}
+	for _, list := range g {
+		sort.Slice(list, func(i, j int) bool { return list[i].addr < list[j].addr })
+	}
+	s.dlGroups = g
+}
+
+// BroadcastToClients: one copy of each TUN packet per client DEVICE (IP),
+// spread flow-pinned across that device's download sessions. Sending to
+// every session (old behavior) made a single device with N R-connections
+// receive N identical copies — N× wire waste, TCP silently dropped dups.
 func (s *Server) BroadcastToClients() {
+	var rr uint64
 	for {
 		select {
 		case <-s.stopCh:
 			return
 		case pkt := <-s.fromTUN:
+			t0 := time.Now()
+			flow, hasFlow := channel.HashPacketFlow(pkt)
 			s.mu.RLock()
-			for _, client := range s.clients {
+			for _, sessions := range s.dlGroups {
+				if len(sessions) == 0 {
+					continue
+				}
+				idx := 0
+				if len(sessions) > 1 {
+					if hasFlow {
+						idx = int(flow % uint32(len(sessions)))
+					} else {
+						idx = int(atomic.AddUint64(&rr, 1) % uint64(len(sessions)))
+					}
+				}
 				select {
-				case client.writeCh <- pkt:
+				case sessions[idx].writeCh <- pkt:
 				case <-s.stopCh:
 					s.mu.RUnlock()
 					return
 				}
 			}
 			s.mu.RUnlock()
+			s.bcastNanos.Add(uint64(time.Since(t0)))
+			s.bcastPkts.Add(1)
 		}
 	}
 }
@@ -860,11 +917,14 @@ func (s *Server) clientDispatcher(client *ClientSession) {
 			} else {
 				idx = int(atomic.AddUint64(&rrIndex, 1) % uint64(n))
 			}
+			t0 := time.Now()
 			select {
 			case queues[idx] <- data:
 			case <-s.stopCh:
 				return
 			}
+			s.dispNanos.Add(uint64(time.Since(t0)))
+			s.dispPkts.Add(1)
 		}
 	}
 }
@@ -910,6 +970,12 @@ func (s *Server) handleConnection(netConn net.Conn) {
 	sshConn, chans, reqs, err := ssh.NewServerConn(netConn, s.config)
 	if err != nil {
 		s.incStat("sshd_fails")
+		// Log handshake failures (no-common-algorithm, auth, etc.) —
+		// without this the counter incremented silently and the real
+		// cause was invisible in logs.
+		s.logger.Warn("SSH handshake failed",
+			zap.String("remote", netConn.RemoteAddr().String()),
+			zap.Error(err))
 		netConn.Close()
 		return
 	}
@@ -925,10 +991,12 @@ func (s *Server) handleConnection(netConn net.Conn) {
 		stopCh:   make(chan struct{}),
 		dispStop: make(chan struct{}),
 		isVPN:    s.vpnUsers[sshConn.User()],
+		addr:     sshConn.RemoteAddr().String(),
 	}
 
 	s.mu.Lock()
 	s.clients[sshConn.RemoteAddr().String()] = client
+	s.rebuildDLGroupsLocked()
 	s.mu.Unlock()
 
 	go s.clientDispatcher(client)
@@ -936,6 +1004,7 @@ func (s *Server) handleConnection(netConn net.Conn) {
 	defer func() {
 		s.mu.Lock()
 		delete(s.clients, sshConn.RemoteAddr().String())
+		s.rebuildDLGroupsLocked()
 		s.mu.Unlock()
 		close(client.writeCh)
 	}()
@@ -1000,6 +1069,14 @@ func (s *Server) handleChannel(client *ClientSession, newChan ssh.NewChannel) {
 	client.types[id] = channelType
 	client.readChs = nil
 	client.mu.Unlock()
+
+	// Download-capable: enter the session into broadcast IP groups.
+	if channelType == "vpn-read" {
+		client.hasRead.Store(true)
+		s.mu.Lock()
+		s.rebuildDLGroupsLocked()
+		s.mu.Unlock()
+	}
 
 	s.incStat("ch_opened")
 
@@ -1140,6 +1217,7 @@ func (s *Server) Close() error {
 		client.conn.Close()
 		delete(s.clients, addr)
 	}
+	s.rebuildDLGroupsLocked()
 
 	return s.listener.Close()
 }
@@ -1165,6 +1243,36 @@ func (s *Server) WriteStats() (avgMs float64, pkts uint64) {
 		return 0, 0
 	}
 	return float64(s.wrNanos.Load()) / float64(n) / 1e6, n
+}
+
+// StageStats: avg ms for broadcast (fromTUN→writeCh) and dispatcher (writeCh→queue).
+func (s *Server) StageStats() (bcastMs, dispMs float64, bpkts, dpkts uint64) {
+	bpkts = s.bcastPkts.Load()
+	dpkts = s.dispPkts.Load()
+	if bpkts > 0 {
+		bcastMs = float64(s.bcastNanos.Load()) / float64(bpkts) / 1e6
+	}
+	if dpkts > 0 {
+		dispMs = float64(s.dispNanos.Load()) / float64(dpkts) / 1e6
+	}
+	return
+}
+
+// QueueDepths: live fill levels for every download-path queue (the
+// «наполненность» gauge — full queue = drain slower than ingress).
+func (s *Server) QueueDepths() map[string]int {
+	d := map[string]int{
+		"from_tun": len(s.fromTUN),
+		"to_tun":   len(s.toTUN),
+	}
+	s.mu.RLock()
+	i := 0
+	for _, c := range s.clients {
+		d[fmt.Sprintf("write_ch_%d", i)] = len(c.writeCh)
+		i++
+	}
+	s.mu.RUnlock()
+	return d
 }
 
 // RequestSpeedtest opens a "speedtest-ctrl" channel to a VPN client
