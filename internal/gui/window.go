@@ -351,6 +351,14 @@ func (a *App) createHelpDashboard() fyne.CanvasObject {
 	)
 }
 
+func joinInts(v []int) string {
+	parts := make([]string, 0, len(v))
+	for _, x := range v {
+		parts = append(parts, fmt.Sprintf("%d", x))
+	}
+	return strings.Join(parts, ",")
+}
+
 func (a *App) createSettingsTab() fyne.CanvasObject {
 	cli := a.config.Client
 
@@ -445,6 +453,41 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 	}
 	fontEntry.PlaceHolder = "9..24 (default 11)"
 
+	// --- Tuning (buffers/windows) — see config.TuningConfig ---
+	tun := a.config.TuningOr()
+	tunWindowEntry := widget.NewEntry()
+	tunWindowEntry.SetText(fmt.Sprintf("%d", tun.SSHWindowKB))
+	tunWindowEntry.PlaceHolder = "SSH window KB (default 128)"
+	tunDLQEntry := widget.NewEntry()
+	tunDLQEntry.SetText(fmt.Sprintf("%d", tun.DownloadQueue))
+	tunDLQEntry.PlaceHolder = "download queue (default 32)"
+	tunULQEntry := widget.NewEntry()
+	tunULQEntry.SetText(fmt.Sprintf("%d", tun.UploadQueue))
+	tunULQEntry.PlaceHolder = "upload queue (default 512)"
+	tunTCPEntry := widget.NewEntry()
+	tunTCPEntry.SetText(fmt.Sprintf("%d", tun.TCPReadBuf))
+	tunTCPEntry.PlaceHolder = "TCP buf bytes (default 262144)"
+	tunTxQEntry := widget.NewEntry()
+	tunTxQEntry.SetText(fmt.Sprintf("%d", tun.TxQLen))
+	tunTxQEntry.PlaceHolder = "txqueuelen (default 100)"
+
+	// refreshForm re-reads a.config into all visible entries (after fetch).
+	refreshForm := func() {
+		c := a.config.Client
+		serverEntry.SetText(c.ServerAddr)
+		portEntry.SetText(fmt.Sprintf("%d", c.ServerPort))
+		extraPortsEntry.SetText(joinInts(c.ExtraPorts))
+		tlsPortsEntry.SetText(joinInts(c.TLSPorts))
+		tunNameEntry.SetText(c.TUNName)
+		tunAddrEntry.SetText(c.TUNAddr)
+		t := a.config.TuningOr()
+		tunWindowEntry.SetText(fmt.Sprintf("%d", t.SSHWindowKB))
+		tunDLQEntry.SetText(fmt.Sprintf("%d", t.DownloadQueue))
+		tunULQEntry.SetText(fmt.Sprintf("%d", t.UploadQueue))
+		tunTCPEntry.SetText(fmt.Sprintf("%d", t.TCPReadBuf))
+		tunTxQEntry.SetText(fmt.Sprintf("%d", t.TxQLen))
+	}
+
 	var fetchBtn *widget.Button
 	fetchBtn = widget.NewButton("Конфиг с сервера", func() {
 		if a.client == nil || !a.client.IsRunning() {
@@ -502,8 +545,9 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 						return
 					}
 				}
+				refreshForm()
 				dialog.ShowInformation("Конфиг с сервера",
-					"Принято и сохранено в client.yaml. Переподключитесь (ReconnectNow), чтобы применить буферы/окна.", a.mainWin)
+					"Принято и сохранено в client.yaml.\nDisconnect → Connect чтобы применить буферы/окна.", a.mainWin)
 			}
 		}()
 	})
@@ -596,6 +640,24 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 		a.config.Client.TLSSNI = tlsSNIEntry.Text
 		a.config.Client.MonitorFontSize = monFont
 
+		// Tuning fields (invalid → keep current).
+		if v, err := strconv.Atoi(tunWindowEntry.Text); err == nil && v > 0 {
+			a.config.Tuning.SSHWindowKB = v
+		}
+		if v, err := strconv.Atoi(tunDLQEntry.Text); err == nil && v > 0 {
+			a.config.Tuning.DownloadQueue = v
+		}
+		if v, err := strconv.Atoi(tunULQEntry.Text); err == nil && v > 0 {
+			a.config.Tuning.UploadQueue = v
+		}
+		if v, err := strconv.Atoi(tunTCPEntry.Text); err == nil && v > 0 {
+			a.config.Tuning.TCPReadBuf = v
+			a.config.Tuning.TCPWriteBuf = v
+		}
+		if v, err := strconv.Atoi(tunTxQEntry.Text); err == nil && v > 0 {
+			a.config.Tuning.TxQLen = v
+		}
+
 		if a.configPath != "" {
 			if err := config.Save(a.configPath, a.config); err != nil {
 				dialog.ShowError(fmt.Errorf("save client.yaml: %w", err), a.mainWin)
@@ -669,6 +731,15 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 		helpHeading("МОНИТОР"),
 		widget.NewForm(
 			widget.NewFormItem("Font size", fontEntry),
+		),
+		widget.NewSeparator(),
+		helpHeading("БУФЕРЫ / ОКНА (tuning)"),
+		widget.NewForm(
+			widget.NewFormItem("SSH window KB", tunWindowEntry),
+			widget.NewFormItem("Download queue", tunDLQEntry),
+			widget.NewFormItem("Upload queue", tunULQEntry),
+			widget.NewFormItem("TCP buf (bytes)", tunTCPEntry),
+			widget.NewFormItem("txqueuelen", tunTxQEntry),
 		),
 		widget.NewSeparator(),
 	)
