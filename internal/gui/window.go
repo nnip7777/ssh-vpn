@@ -387,9 +387,10 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 	passwordEntry := widget.NewPasswordEntry()
 	passwordEntry.SetText(cli.Password)
 
-	encEntry := widget.NewEntry()
-	encEntry.SetText(a.config.Security.Encryption)
-	encEntry.PlaceHolder = "aes256-gcm | chacha20-poly1305 | none"
+	encSelect := widget.NewSelect([]string{"aes256-gcm", "chacha20-poly1305", "none"}, nil)
+	if a.config.Security.Encryption != "" {
+		encSelect.SetSelected(a.config.Security.Encryption)
+	}
 
 	tunNameEntry := widget.NewEntry()
 	tunNameEntry.SetText(cli.TUNName)
@@ -497,7 +498,9 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 		tlsPortsEntry.SetText(joinInts(c.TLSPorts))
 		tunNameEntry.SetText(c.TUNName)
 		tunAddrEntry.SetText(c.TUNAddr)
-		encEntry.SetText(a.config.Security.Encryption)
+		if a.config.Security.Encryption != "" {
+			encSelect.SetSelected(a.config.Security.Encryption)
+		}
 		t := a.config.TuningOr()
 		tunWindowEntry.SetText(fmt.Sprintf("%d", t.SSHWindowKB))
 		tunDLQEntry.SetText(fmt.Sprintf("%d", t.DownloadQueue))
@@ -657,8 +660,8 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 		a.config.Client.TLSMimicry = tlsMimicryCheck.Checked
 		a.config.Client.TLSSNI = tlsSNIEntry.Text
 		a.config.Client.MonitorFontSize = monFont
-		if e := strings.TrimSpace(encEntry.Text); e != "" {
-			a.config.Security.Encryption = e
+		if encSelect.Selected != "" {
+			a.config.Security.Encryption = encSelect.Selected
 		}
 
 		// Tuning fields (invalid → keep current).
@@ -719,7 +722,7 @@ func (a *App) createSettingsTab() fyne.CanvasObject {
 		widget.NewFormItem("Extra SSH ports", extraPortsEntry),
 		widget.NewFormItem("Username", usernameEntry),
 		widget.NewFormItem("Password", passwordEntry),
-		widget.NewFormItem("Encryption", encEntry),
+		widget.NewFormItem("Encryption", encSelect),
 		widget.NewFormItem("TUN Name", tunNameEntry),
 		widget.NewFormItem("TUN Address", tunAddrEntry),
 		widget.NewFormItem("Lock path", lockEntry),
