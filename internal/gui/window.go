@@ -359,9 +359,12 @@ func showErrorCopyable(parent fyne.Window, title string, err error) {
 	e.SetText(msg)
 	e.MultiLine = true
 	e.Wrapping = fyne.TextWrapBreak
-	e.SetMinRowsVisible(3)
+	e.SetMinRowsVisible(4)
 	e.Disabled() // selectable but not editable
-	dialog.ShowCustom(title, "Close", e, parent)
+	// ShowCustom sizes the window to content MinSize — a long single-line
+	// error produced a tiny unusable dialog. GridWrap forces min width560.
+	dialog.ShowCustom(title, "Close",
+		container.NewGridWrap(fyne.NewSize(560, 0), e), parent)
 }
 
 func joinInts(v []int) string {
