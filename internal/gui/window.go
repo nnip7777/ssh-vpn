@@ -806,64 +806,64 @@ func (a *App) createHelpTab() fyne.CanvasObject {
 		widget.NewSeparator(),
 
 		helpHeading("КОМАНДЫ · КЛИЕНТ macOS"),
-		helpCmd("pgrep -fl ssh-vpn",
+		a.helpCmd("pgrep -fl ssh-vpn",
 			"жив ли процесс клиента; зомби после зависшего Quit держит utun и маршруты — поэтому «перезапуск» не помогал",
 			"kill -9 $(pgrep ssh-vpn)  # затем снова Connect"),
-		helpCmd("netstat -nr | grep -E '^0/1|^128.0.0.0/1|utun'",
+		a.helpCmd("netstat -nr | grep -E '^0/1|^128.0.0.0/1|utun'",
 			"висят ли VPN-маршруты (0/1 + 128.0.0.0/1 = весь трафик в туннель); пусто = чисто",
 			"перезапуск клиента — он сам зачищает такие маршруты при старте"),
-		helpCmd("route -n get <IP-СЕРВЕРА>",
+		a.helpCmd("route -n get <IP-СЕРВЕРА>",
 			"куда уходит трафик к серверу: gateway не из текущей сети (после сна/DHCP) = чёрная дыра, из-за неё «ребут единственный выход»",
 			"sudo route -n delete -host <IP-СЕРВЕРА>  # клиент добавит заново сам"),
-		helpCmd("ifconfig | grep utun",
+		a.helpCmd("ifconfig | grep utun",
 			"живы ли utun-интерфейсы (мусор от старых запусков)",
 			"kill -9 старого процесса — интерфейс исчезнет сам"),
-		helpCmd("ping -c 3 1.1.1.1",
+		a.helpCmd("ping -c 3 1.1.1.1",
 			"базальная связность: идёт ли вообще трафик через туннель",
 			"—"),
-		helpCmd("tail -f log/ssh-vpn-gui_*.log",
+		a.helpCmd("tail -f log/ssh-vpn-gui_*.log",
 			"журнал: реконнекты, чистка маршрутов («stale VPN route»), причины остановок",
 			"—"),
 		widget.NewSeparator(),
 
 		helpHeading("КОМАНДЫ · КЛИЕНТ Linux"),
-		helpCmd("pgrep -fl ssh-vpn",
+		a.helpCmd("pgrep -fl ssh-vpn",
 			"жив ли процесс клиента",
 			"kill -9 $(pgrep ssh-vpn)"),
-		helpCmd("ip route | grep -E '0.0.0.0/1|128.0.0.0/1|tun'",
+		a.helpCmd("ip route | grep -E '0.0.0.0/1|128.0.0.0/1|tun'",
 			"висят ли VPN-маршруты / TUN-интерфейсы",
 			"sudo ip route del 0.0.0.0/1; sudo ip route del 128.0.0.0/1"),
-		helpCmd("ip route get <IP-СЕРВЕРА>",
+		a.helpCmd("ip route get <IP-СЕРВЕРА>",
 			"куда уходит трафик к серверу (не ушёл ли в мёртвый туннель)",
 			"убрать протухший маршрут командой ip route del …"),
-		helpCmd("ip -br addr | grep tun",
+		a.helpCmd("ip -br addr | grep tun",
 			"жив ли TUN-интерфейс клиента (tun0/tun1)",
 			"—"),
-		helpCmd("ping -c 3 1.1.1.1",
+		a.helpCmd("ping -c 3 1.1.1.1",
 			"базальная связность через туннель",
 			"—"),
-		helpCmd("tail -f log/ssh-vpn-gui_*.log",
+		a.helpCmd("tail -f log/ssh-vpn-gui_*.log",
 			"журнал клиента",
 			"—"),
 		widget.NewSeparator(),
 
 		helpHeading("КОМАНДЫ · СЕРВЕР (Linux VPS)"),
-		helpCmd("systemctl status ssh-vpn-server",
+		a.helpCmd("systemctl status ssh-vpn-server",
 			"жив ли сервис сервера",
 			"sudo systemctl restart ssh-vpn-server"),
-		helpCmd("tail -f /root/ssh-vpn/log/ssh-vpn-server_*.log",
+		a.helpCmd("tail -f /root/ssh-vpn/log/ssh-vpn-server_*.log",
 			"логи сервера: event stats раз в 5 мин (ch_opened/ch_errors/tun_errors/sshd_conns) — агрегаты вместо миллиона строк",
 			"—"),
-		helpCmd("ip link show ssh-vpn0",
+		a.helpCmd("ip link show ssh-vpn0",
 			"TUN-интерфейс сервера; после kill -9 бывает «file descriptor in bad state»",
 			"sudo ip link delete ssh-vpn0 && sudo systemctl restart ssh-vpn-server"),
-		helpCmd("sudo iptables -t nat -L POSTROUTING -n | grep MASQUERADE",
+		a.helpCmd("sudo iptables -t nat -L POSTROUTING -n | grep MASQUERADE",
 			"правило NAT для 10.8.0.0/24 — без него клиенты подключены, но не выходят в интернет",
 			"sudo iptables -t nat -A POSTROUTING -s 10.8.0.0/24 -o eth0 -j MASQUERADE"),
-		helpCmd("ss -tlnp | grep 2222",
+		a.helpCmd("ss -tlnp | grep 2222",
 			"слушает ли сервер порты (основной 2222 + extra-порты redundancy)",
 			"sudo systemctl restart ssh-vpn-server"),
-		helpCmd("sudo journalctl -u ssh-vpn-server -n 50 --no-pager",
+		a.helpCmd("sudo journalctl -u ssh-vpn-server -n 50 --no-pager",
 			"старт/остановки сервиса и падения (сам лог пишется в файл выше)",
 			"—"),
 	)
@@ -888,7 +888,9 @@ func helpPara(text string) fyne.CanvasObject {
 
 // helpCmd renders one diagnostic command: the command itself (monospace),
 // what it checks, and the fix command (when there is one).
-func helpCmd(cmd, checks, fix string) fyne.CanvasObject {
+// Fyne labels are not selectable, so each command gets a Copy button —
+// this tab is useless if you have to retype commands by hand.
+func (a *App) helpCmd(cmd, checks, fix string) fyne.CanvasObject {
 	cmdLabel := widget.NewLabel(cmd)
 	cmdLabel.TextStyle = fyne.TextStyle{Monospace: true}
 	cmdLabel.Wrapping = fyne.TextWrapBreak
@@ -896,15 +898,33 @@ func helpCmd(cmd, checks, fix string) fyne.CanvasObject {
 	checksLabel := widget.NewLabel("смотрит: " + checks)
 	checksLabel.Wrapping = fyne.TextWrapBreak
 
-	objects := []fyne.CanvasObject{cmdLabel, checksLabel}
+	objects := []fyne.CanvasObject{a.copyRow(cmd, cmdLabel), checksLabel}
 	if fix != "" && fix != "—" {
 		fixLabel := widget.NewLabel("чинит:   " + fix)
 		fixLabel.TextStyle = fyne.TextStyle{Monospace: true}
 		fixLabel.Wrapping = fyne.TextWrapBreak
-		objects = append(objects, fixLabel)
+		objects = append(objects, a.copyRow(fix, fixLabel))
 	}
 	objects = append(objects, widget.NewSeparator())
 	return container.NewVBox(objects...)
+}
+
+// copyRow places a Copy button to the right of a command label:
+// one click puts the raw command into the system clipboard.
+func (a *App) copyRow(cmd string, label fyne.CanvasObject) fyne.CanvasObject {
+	var btn *widget.Button
+	btn = widget.NewButton("Copy", func() {
+		if a.mainWin == nil {
+			return
+		}
+		a.mainWin.Clipboard().SetContent(cmd)
+		go func() {
+			btn.SetText("✓")
+			time.Sleep(1200 * time.Millisecond)
+			btn.SetText("Copy")
+		}()
+	})
+	return container.NewBorder(nil, nil, nil, btn, label)
 }
 
 func parsePort(s string) int {
